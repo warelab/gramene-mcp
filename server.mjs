@@ -100,7 +100,7 @@ function siteInstructions(site) {
 // want to inspect transport, protocol versions, and capabilities without an
 // initialize round-trip — modeled on https://pubmed.caseyjhand.com/mcp).
 const SERVER_NAME = "gramene-mcp";
-const SERVER_VERSION = "0.7.0";
+const SERVER_VERSION = "0.8.0";
 const SERVER_DESCRIPTION =
   "MCP server bridging AI agents to the Gramene plant genomics database " +
   "via the public REST API at data.gramene.org. Tools cover gene search, " +
@@ -2898,6 +2898,352 @@ async function tool_lof_variants_for_gene(args, site) {
   };
 }
 
+// --- blast_search: sequence similarity search through gramene-blast -------------
+// gramene-blast is the service behind the Ensembl browsers' BLAST tool: an EBI-style job queue
+// (POST /run -> job id, GET /status/:id, GET /result/:id/json) over the databases in
+// /scratch/olson/fasta. Things about it that shape this tool, all measured 2026-12-01:
+//  - A database is <system_name>/<Ucfirst(system_name)>.<assembly.default>.<type>. One directory
+//    can hold several assemblies of a species (59 genome/site pairs do), so the assembly cannot be
+//    guessed: it comes from maps.assembly_default (core meta assembly.default, NOT assembly.name).
+//  - FASTA headers are bare ids: transcript ids in cdna/cds, TRANSLATION ids in pep. Translation
+//    ids are unrelated to anything indexed for ~45% of genomes (BTx623's are GenBank accessions),
+//    so pep.all hits cannot be tied to genes. A protein query therefore runs as tblastn against
+//    cds.all: same hits and scores as blastp against pep.all, about a second slower, and every
+//    hit is a transcript id. pep.all is never used.
+//  - A job id is a hash of the request, so an identical request reuses the same job and its
+//    cached result. That makes this tool resumable with no state: if a search outlives the wait,
+//    calling again with the same arguments collects it.
+//  - The queue runs 3 jobs at a time and is shared with browser users, hence the caps below.
+//  - Jobs usually take 0.2-6 s; tblastn against a large genome has taken 73 s, blastn 274 s.
+const BLAST_BASE = (process.env.GRAMENE_BLAST_BASE || "http://localhost:2502").replace(/\/$/, "");
+const BLAST = {
+  maxGenomes: 4, maxNt: 20_000, maxAa: 5_000, minLen: 12,
+  defaultHits: 10, maxHits: 50,
+  defaultWaitS: 40, maxWaitS: 90, pollMs: 1000,
+  httpTimeoutMs: 10_000, maxResultBytes: 4_000_000,
+  // unfinished jobs this server may have in the shared queue at once
+  maxOutstanding: Number(process.env.GRAMENE_BLAST_MAX_OUTSTANDING || "6"),
+  locusGapBp: 10_000,           // genome HSPs closer than this, same strand, are one locus
+  mapsTtlMs: 600_000,
+};
+const blastState = { maps: new Map(), outstanding: new Map(), hasTranscripts: new Map() };
+
+// Does this site's index carry transcript ids at all? (v69 predates the field.) Asked once per
+// site, so that an unmapped hit can be explained correctly: a site without the field is not the
+// same thing as a database built from another annotation.
+async function blastSiteHasTranscripts(site) {
+  if (blastState.hasTranscripts.has(site.id)) return blastState.hasTranscripts.get(site.id);
+  let has = true;
+  try { has = ((await searchFetch(site, { q: "transcript_ids__attr_ss:*", rows: 0 })).response?.numFound || 0) > 0; } catch { /* assume it does */ }
+  blastState.hasTranscripts.set(site.id, has);
+  return has;
+}
+
+async function blastHttp(path, { form, json = false } = {}) {
+  let r;
+  try {
+    r = await fetch(BLAST_BASE + path, {
+      method: form ? "POST" : "GET",
+      redirect: "error",
+      headers: form ? { "Content-Type": "application/x-www-form-urlencoded" } : {},
+      body: form ? new URLSearchParams(form).toString() : undefined,
+      signal: AbortSignal.timeout(BLAST.httpTimeoutMs),
+    });
+  } catch (e) {
+    throw new Error(`BLAST service is not reachable from this MCP server (${BLAST_BASE}): ${e?.message || e}`);
+  }
+  const text = await ensReadCapped(r, BLAST.maxResultBytes);
+  return { ok: r.ok, status: r.status, body: json && r.ok ? JSON.parse(text) : text.trim() };
+}
+
+// genome maps of this site, by system_name (cached: they change only when a site is rebuilt)
+async function blastGenomes(site) {
+  const hit = blastState.maps.get(site.id);
+  if (hit && hit.expires > Date.now()) return hit.byName;
+  const maps = await apiGet(site, "/maps", { rows: -1 });
+  const byName = new Map();
+  for (const m of Array.isArray(maps) ? maps : []) {
+    if (m.type === "genome" && m.system_name) byName.set(m.system_name, { map: m._id, display_name: m.display_name ?? null, assembly: m.assembly_default ?? null });
+  }
+  if (!byName.size) throw new Error(`blast_search: site ${site.id} returned no genome maps`);
+  blastState.maps.set(site.id, { byName, expires: Date.now() + BLAST.mapsTtlMs });
+  return byName;
+}
+
+function blastCleanSequence(input, declared) {
+  const lines = String(input).replace(/\r/g, "").split("\n");
+  if (lines.filter((l) => l.startsWith(">")).length > 1) throw new Error("blast_search: one sequence per call (the input holds several FASTA records)");
+  const seq = lines.filter((l) => !l.startsWith(">")).join("").replace(/[\s\d]/g, "").toUpperCase();
+  if (!seq) throw new Error("blast_search: 'sequence' holds no residues");
+  if (/[^A-Z*-]/.test(seq)) throw new Error("blast_search: 'sequence' contains characters that are not sequence letters");
+  const acgt = (seq.match(/[ACGTUN]/g) || []).length;
+  const type = declared || (acgt / seq.length >= 0.9 ? "nucleotide" : "protein");
+  const max = type === "protein" ? BLAST.maxAa : BLAST.maxNt;
+  if (seq.length < BLAST.minLen) throw new Error(`blast_search: sequence is ${seq.length} residues; the minimum is ${BLAST.minLen}`);
+  if (seq.length > max) throw new Error(`blast_search: sequence is ${seq.length} residues; the maximum for a ${type} query is ${max}`);
+  return { seq: seq.replace(/\*$/, ""), type };
+}
+
+// The request gramene-blast expects (the fields the Ensembl tool sends). Everything here is part
+// of the job's identity, so it must be deterministic for a repeat call to find the same job.
+function blastParams({ program, database, seq, type, evalue, targets, hsps }) {
+  const p = {
+    program, database, sequence: `>query\n${seq}`, stype: type === "protein" ? "protein" : "dna",
+    exp: String(evalue), alignments: String(targets), scores: String(targets), hsps: String(hsps),
+    filter: "T", gapalign: "1", dropoff: "0", title: "gramene-mcp",
+  };
+  if (program === "blastn") Object.assign(p, { match_scores: "1,-3", gapopen: "5", gapext: "2" });
+  else if (program === "tblastx") Object.assign(p, { matrix: "BLOSUM62" });       // tblastx is ungapped: no gap costs
+  else Object.assign(p, { matrix: "BLOSUM62", gapopen: "11", gapext: "1", compstats: "F" });
+  return p;
+}
+
+const blastUnion = (ivs) => {          // total length covered by [a,b] intervals
+  let total = 0, end = -Infinity;
+  for (const [a, b] of ivs.map(([x, y]) => (x <= y ? [x, y] : [y, x])).sort((p, q) => p[0] - q[0])) {
+    if (a > end) { total += b - a + 1; end = b; } else if (b > end) { total += b - end; end = b; }
+  }
+  return total;
+};
+const blastRound = (x, d = 1) => (x == null ? null : Math.round(x * 10 ** d) / 10 ** d);
+const blastHsp = (h, withSeqs) => ({
+  evalue: h.evalue, bits: blastRound(h.bits), identity_pct: blastRound(h.identity), align_len: h.align_len,
+  query_start: h.query_start, query_end: h.query_end, hit_start: h.hit_start, hit_end: h.hit_end,
+  ...(withSeqs && h.qseq && { qseq: h.qseq, midline: h.midline, hseq: h.hseq }),
+});
+
+// cdna/cds hits are transcripts: collapse them to genes through the index.
+async function blastGeneHits(site, g, result, qlen, maxHits, withSeqs) {
+  const perTx = result.hits.map((h) => {
+    const best = h.hsps.reduce((a, b) => (b.bits > a.bits ? b : a));
+    return {
+      transcript_id: h.id, evalue: Math.min(...h.hsps.map((x) => x.evalue)), bits: blastRound(best.bits),
+      identity_pct: blastRound(best.identity), align_len: best.align_len,
+      query_coverage_pct: blastRound(100 * blastUnion(h.hsps.map((x) => [x.query_start, x.query_end])) / qlen),
+      n_hsps: h.hsps.length, best,
+    };
+  });
+  // 1. transcript id -> gene, exact (the field is a lower-cased keyword, so match on lower case)
+  const txGene = new Map(), genes = new Map();
+  const ids = [...new Set(perTx.map((t) => t.transcript_id))];
+  const lookup = async (field, values, onDoc) => {
+    for (const part of chunk(values, 40)) {
+      let res;
+      try {
+        res = await searchFetch(site, {
+          q: "*:*", fq: [`${field}:(${part.map(solrEscapeValue).join(" OR ")})`, `map:${solrEscapeValue(g.map)}`],
+          fl: "id,name,description,transcript_ids__attr_ss", rows: part.length * 3,
+        });
+      } catch { return false; }         // a site without the field (v69) answers with an error
+      for (const d of res.response?.docs || []) { genes.set(d.id, d); onDoc(d); }
+    }
+    return true;
+  };
+  await lookup("transcript_ids__attr_ss", ids, (d) => { for (const t of d.transcript_ids__attr_ss || []) txGene.set(String(t).toLowerCase(), d.id); });
+  // 2. fallback: the database may carry another annotation's transcript ids for the same genes
+  //    (v70's sorghum_bicolor). Strip the transcript suffix and require an EXACT gene id in this
+  //    same assembly, which cannot match a different gene.
+  const stemOf = (id) => id.replace(/([._-][TtPp]?\d{1,3})$/, "");
+  const unresolved = ids.filter((id) => !txGene.has(id.toLowerCase()) && stemOf(id) !== id);
+  const byStem = new Map();
+  if (unresolved.length) {
+    const have = new Set();
+    await lookup("id", [...new Set(unresolved.map(stemOf))], (d) => have.add(d.id));
+    for (const id of unresolved) if (have.has(stemOf(id))) byStem.set(id, stemOf(id));
+  }
+  const out = new Map();
+  for (const t of perTx) {
+    const viaTx = txGene.get(t.transcript_id.toLowerCase());
+    const gid = viaTx || byStem.get(t.transcript_id) || null;
+    const key = gid || `tx:${t.transcript_id}`;
+    const cur = out.get(key);
+    if (cur) { cur.transcripts_hit.push(t.transcript_id); continue; }      // perTx is best-first
+    const doc = gid ? genes.get(gid) : null;
+    const { best, ...stats } = t;
+    out.set(key, {
+      gene_id: gid, name: doc?.name ?? null, description: doc?.description ?? null,
+      ...(gid && !viaTx && { gene_matched_by: "id stem (the database's transcript ids differ from this site's)" }),
+      ...stats, transcripts_hit: [t.transcript_id],
+      ...(withSeqs && best.qseq && { alignment: blastHsp(best, true) }),
+    });
+  }
+  const hits = [...out.values()];
+  const unmapped = hits.filter((h) => !h.gene_id).length;
+  const siteHasTx = unmapped ? await blastSiteHasTranscripts(site) : true;
+  return {
+    n_hits: hits.length, hits: hits.slice(0, maxHits),
+    ...(unmapped && {
+      hits_without_gene: unmapped,
+      warning: !siteHasTx
+        ? `This site's index does not record transcript ids, so ${unmapped} of ${hits.length} hits are reported as transcripts without a gene. The hits are real; use target:'genome' to get coordinates and the genes there, or search a newer release.`
+        : unmapped === hits.length
+        ? `None of the ${hits.length} hits could be tied to a gene on this site: the BLAST database for ${g.name} appears to be from a different annotation than this site's index. The hits are real sequence matches; use target:'genome' to get coordinates and the genes there.`
+        : `${unmapped} of ${hits.length} hits could not be tied to a gene on this site (transcript ids not in its index).`,
+    }),
+  };
+}
+
+// genome hits are HSPs on chromosomes: chain them into loci and name the genes there.
+async function blastGenomeLoci(site, g, result, qlen, maxHits, withSeqs) {
+  const hsps = [];
+  for (const h of result.hits) {
+    for (const x of h.hsps) {
+      const minus = x.hit_start > x.hit_end || /^-/.test(String(x.frame).split("/")[1] || "") || /\/minus$/.test(x.strand);
+      hsps.push({ ...x, region: h.id, start: Math.min(x.hit_start, x.hit_end), end: Math.max(x.hit_start, x.hit_end), strand: minus ? -1 : 1 });
+    }
+  }
+  hsps.sort((a, b) => a.region.localeCompare(b.region) || a.strand - b.strand || a.start - b.start);
+  const loci = [];
+  for (const h of hsps) {
+    const last = loci[loci.length - 1];
+    if (last && last.region === h.region && last.strand === h.strand && h.start - last.end <= BLAST.locusGapBp) {
+      last.end = Math.max(last.end, h.end); last.parts.push(h);
+    } else loci.push({ region: h.region, strand: h.strand, start: h.start, end: h.end, parts: [h] });
+  }
+  const shaped = loci.map((l) => {
+    const best = l.parts.reduce((a, b) => (b.bits > a.bits ? b : a));
+    return {
+      region: l.region, start: l.start, end: l.end, strand: l.strand,
+      evalue: Math.min(...l.parts.map((x) => x.evalue)), bits: blastRound(best.bits),
+      total_bits: blastRound(l.parts.reduce((a, x) => a + x.bits, 0)),
+      identity_pct: blastRound(best.identity),
+      query_coverage_pct: blastRound(100 * blastUnion(l.parts.map((x) => [x.query_start, x.query_end])) / qlen),
+      n_hsps: l.parts.length,
+      hsps: l.parts.sort((a, b) => b.bits - a.bits).slice(0, 5).map((x, i) => ({ ...blastHsp(x, withSeqs && i === 0), start: x.start, end: x.end })),
+    };
+  }).sort((a, b) => b.total_bits - a.total_bits);
+  const top = shaped.slice(0, maxHits);
+  // overlapping genes for the listed loci, in one filter query (an OR in q returns nothing here)
+  let annotated = true;
+  for (const part of chunk(top, 25)) {
+    try {
+      const res = await searchFetch(site, {
+        q: "*:*", rows: 500, fl: "id,name,region,start,end,strand",
+        fq: [`map:${solrEscapeValue(g.map)}`,
+             part.map((l) => `(region:${solrEscapeValue(l.region)} AND start:[* TO ${l.end}] AND end:[${l.start} TO *])`).join(" OR ")],
+      });
+      const docs = res.response?.docs || [];
+      for (const l of part) {
+        const here = docs.filter((d) => String(d.region) === l.region && d.start <= l.end && d.end >= l.start);
+        l.genes = here.slice(0, 5).map((d) => ({ gene_id: d.id, name: d.name ?? null, start: d.start, end: d.end, strand: d.strand }));
+        if (here.length > 5) l.genes_total = here.length;
+      }
+    } catch { annotated = false; }
+  }
+  return {
+    n_loci: shaped.length, loci: top,
+    ...(!annotated && { warning: "The gene lookup for these loci failed; coordinates are still valid (use genes_in_region with this map)." }),
+  };
+}
+
+async function tool_blast_search(args, site) {
+  const {
+    sequence, genomes, target = "genes", sequence_type, translated = false,
+    evalue = 1e-5, max_hits = BLAST.defaultHits, include_alignments = false, wait_seconds = BLAST.defaultWaitS,
+  } = args || {};
+  if (typeof sequence !== "string" || !sequence.trim()) throw new Error("blast_search requires 'sequence'");
+  if (!Array.isArray(genomes) || !genomes.length) throw new Error("blast_search requires 'genomes': an array of genome system_names (e.g. ['sorghum_bicolor'])");
+  capArray(genomes, BLAST.maxGenomes, "genomes");
+  if (!["genes", "genome"].includes(target)) throw new Error("blast_search: target must be 'genes' or 'genome'");
+  if (sequence_type !== undefined && !["protein", "nucleotide"].includes(sequence_type)) throw new Error("blast_search: sequence_type must be 'protein' or 'nucleotide'");
+  if (typeof evalue !== "number" || !(evalue > 0) || evalue > 1000) throw new Error("blast_search: evalue must be a number between 0 and 1000");
+  if (!Number.isInteger(max_hits) || max_hits < 1 || max_hits > BLAST.maxHits) throw new Error(`blast_search: max_hits must be an integer from 1 to ${BLAST.maxHits}`);
+  if (typeof wait_seconds !== "number" || wait_seconds < 0 || wait_seconds > BLAST.maxWaitS) throw new Error(`blast_search: wait_seconds must be 0 to ${BLAST.maxWaitS}`);
+  const { seq, type } = blastCleanSequence(sequence, sequence_type);
+  if (translated && type !== "nucleotide") throw new Error("blast_search: translated applies to nucleotide queries only (a protein query is always compared as protein)");
+  if (translated && target === "genome") throw new Error("blast_search: a translated nucleotide search of a whole genome (tblastx) is too slow to offer; use target:'genes'");
+
+  const program = type === "protein" ? "tblastn" : translated ? "tblastx" : "blastn";
+  const dbType = target === "genome" ? "dna.toplevel" : type === "protein" || translated ? "cds.all" : "cdna.all";
+  // genes: ask for extra targets because several transcripts collapse into one gene.
+  // genome: targets are chromosomes; what matters is HSPs per chromosome.
+  const targets = target === "genome" ? 50 : Math.min(150, max_hits * 3);
+  const hsps = target === "genome" ? 20 : 5;
+
+  const known = await blastGenomes(site);
+  const searches = [];
+  for (const name of [...new Set(genomes)]) {
+    const g = typeof name === "string" ? known.get(name) : null;
+    if (!g) {
+      const near = [...known.keys()].filter((k) => typeof name === "string" && name && (k.includes(name.toLowerCase()) || name.toLowerCase().includes(k))).slice(0, 6);
+      searches.push({ genome: name, status: "ERROR", error: `not a genome of this site${near.length ? ` — did you mean ${near.join(", ")}?` : "; list them with mongo_find(collection:'maps') and use system_name"}` });
+      continue;
+    }
+    const entry = { genome: name, display_name: g.display_name, assembly: g.assembly, map: g.map };
+    searches.push(entry);
+    if (!g.assembly) { Object.assign(entry, { status: "ERROR", error: "this site's maps collection has no assembly_default for the genome, so its BLAST database cannot be named" }); continue; }
+    const database = `ensemblgenomes/plants/${name}/${name[0].toUpperCase()}${name.slice(1)}.${g.assembly}.${dbType}`;
+    const params = blastParams({ program, database, seq, type, evalue, targets, hsps });
+    const key = JSON.stringify(Object.entries(params).filter(([k]) => k !== "title").sort());
+    // At the cap, ask the service which of our jobs are really still unfinished: a search that
+    // was submitted and never collected must not hold its slot.
+    if (!blastState.outstanding.has(key) && blastState.outstanding.size >= BLAST.maxOutstanding) {
+      for (const [k, v] of blastState.outstanding) {
+        const st = (await blastHttp(`/status/${encodeURIComponent(v.job)}`)).body;
+        if (st !== "QUEUED" && st !== "RUNNING") blastState.outstanding.delete(k);
+      }
+    }
+    if (!blastState.outstanding.has(key) && blastState.outstanding.size >= BLAST.maxOutstanding) {
+      Object.assign(entry, { status: "ERROR", error: "the BLAST queue is busy with earlier searches from this server; try again in a minute" });
+      continue;
+    }
+    const sub = await blastHttp("/run", { form: params });
+    if (!sub.ok) {
+      Object.assign(entry, { status: "ERROR", error: /Database not found/.test(sub.body) ? `no ${dbType} BLAST database on disk for ${name} (${g.assembly})` : `BLAST service refused the search: ${sub.body.slice(0, 200)}` });
+      continue;
+    }
+    blastState.outstanding.set(key, { job: sub.body });
+    Object.assign(entry, { job_id: sub.body, status: "QUEUED", _key: key, _g: { ...g, name } });
+  }
+
+  // wait for the jobs, within the budget
+  const deadline = Date.now() + wait_seconds * 1000;
+  const live = () => searches.filter((s) => s.job_id && !["FINISHED", "ERROR", "NOT_FOUND"].includes(s.status));
+  for (let first = true; live().length; first = false) {
+    await new Promise((r) => setTimeout(r, first ? 250 : BLAST.pollMs));
+    for (const s of live()) s.status = (await blastHttp(`/status/${encodeURIComponent(s.job_id)}`)).body || s.status;
+    if (Date.now() >= deadline) break;
+  }
+
+  for (const s of searches) {
+    const { _key, _g } = s; delete s._key; delete s._g;
+    if (!s.job_id) continue;
+    if (s.status === "FINISHED" || s.status === "ERROR" || s.status === "NOT_FOUND") blastState.outstanding.delete(_key);
+    if (s.status === "NOT_FOUND") { Object.assign(s, { status: "ERROR", error: "the BLAST service lost this job; call again to resubmit it" }); continue; }
+    if (s.status !== "FINISHED" && s.status !== "ERROR") continue;
+    const res = await blastHttp(`/result/${encodeURIComponent(s.job_id)}/json${include_alignments ? "" : "?seqs=0"}`, { json: true });
+    if (!res.ok) { Object.assign(s, { status: "ERROR", error: String(res.body).replace(/^Job \S+ is ERROR, not FINISHED:?\s*/, "").slice(0, 300) || "the search failed" }); continue; }
+    const m = /T(\d+)H(\d+)M([\d.]+)S/.exec(res.body.runtime || "");
+    if (m) s.runtime_s = blastRound(Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]));
+    const qlen = res.body.query?.length || seq.length;
+    Object.assign(s, !res.body.hits.length
+      ? (target === "genome" ? { n_loci: 0, loci: [] } : { n_hits: 0, hits: [] })
+      : target === "genome"
+        ? await blastGenomeLoci(site, _g, res.body, qlen, max_hits, include_alignments)
+        : await blastGeneHits(site, _g, res.body, qlen, max_hits, include_alignments));
+  }
+
+  const pending = searches.filter((s) => s.status === "QUEUED" || s.status === "RUNNING");
+  if (searches.every((s) => s.status === "ERROR") && searches.every((s) => !s.job_id)) {
+    throw new Error(`blast_search: ${searches.map((s) => `${s.genome}: ${s.error}`).join("; ")}`);
+  }
+  return {
+    query: { type, length: seq.length },
+    program, database: dbType, evalue,
+    complete: !pending.length,
+    ...(pending.length && {
+      next: `${pending.length} search(es) are still running. Call blast_search again with EXACTLY the same arguments to collect them — the job is found by its arguments, nothing is re-run, and finished genomes come back from cache.`,
+    }),
+    searches,
+    notes: [
+      program === "tblastn" && target === "genes" ? "Protein query compared against translated CDS (tblastn vs cds.all): equivalent to blastp against the proteome, and every hit names a transcript and its gene." : null,
+      target === "genes" ? "Hits are genes; transcripts_hit lists the transcripts of that gene that matched, statistics are for the best one. query_coverage_pct is the share of the query aligned." : "Loci are chains of HSPs on one strand within 10 kb (e.g. the exons of one gene). genes:[] means nothing is annotated there on this site — a possible unannotated or pseudogene copy.",
+      "No hits at this evalue is a real negative for the genomes searched, not missing data. A search entry with status ERROR was not searched.",
+      include_alignments ? "Runs of X (protein) or N (DNA) in an aligned query are low-complexity sequence masked by the search filter, not unknown residues in the input." : null,
+    ].filter(Boolean),
+  };
+}
+
 // --- gene_tree_view: open a gene tree in the tbrowse MCP App ---
 // The model-facing result is a short summary; the page itself loads the tree
 // from the site's API, so nothing large passes through the conversation.
@@ -3259,6 +3605,61 @@ const TOOL_REGISTRY = {
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
     handler: tool_lof_variants_for_gene,
+  },
+
+  blast_search: {
+    definition: {
+      name: "blast_search",
+      title: "BLAST a sequence against genomes",
+      description: [
+        "Find where a DNA or protein sequence occurs in up to 4 genomes of this site, by BLAST.",
+        "",
+        "Use for: \"is there a homolog of this protein in sorghum?\", \"which gene is this",
+        "sequence from?\", \"where does this cDNA map?\", \"are there unannotated copies of",
+        "this gene?\". To search with an existing gene, fetch its sequence first with",
+        "gene_sequence (type:'protein' for a homolog search across species).",
+        "",
+        "target:'genes' (default) searches the genome's transcripts and returns GENES, best",
+        "first, each with e-value, bit score, identity and query coverage.",
+        "target:'genome' searches the assembly and returns LOCI (region, start, end, strand)",
+        "with the genes annotated there; a locus with genes:[] is unannotated on this site.",
+        "The query type is detected (override with sequence_type). A protein query is compared",
+        "as protein. For a nucleotide query from a different species, translated:true compares",
+        "at the protein level and finds more distant homologs (target:'genes' only).",
+        "",
+        "genomes takes system_names (e.g. 'sorghum_bicolor', 'oryza_sativa', 'zea_mays') — the",
+        "system_name on gene documents and in mongo_find(collection:'maps').",
+        "",
+        "Most searches finish in a few seconds. If one is still running when the wait ends, the",
+        "result says complete:false — call again with EXACTLY the same arguments to collect it",
+        "(nothing is re-run). Do not change any argument when doing so.",
+        "",
+        "For homologs of a gene that is already in this database, expand_gene_set (curated",
+        "Compara orthologs/paralogs) is faster and more reliable than BLAST; use blast_search",
+        "for sequences that are not genes here, for genomes outside the Compara analysis, or",
+        "to look for unannotated copies.",
+      ].join("\n"),
+      inputSchema: {
+        type: "object",
+        properties: {
+          sequence: { type: "string", description: `One DNA or protein sequence, raw or FASTA (max ${BLAST.maxNt} nt or ${BLAST.maxAa} aa).` },
+          genomes: {
+            type: "array", items: { type: "string" }, minItems: 1, maxItems: BLAST.maxGenomes,
+            description: `Genome system_names to search (max ${BLAST.maxGenomes}), e.g. ['sorghum_bicolor'].`,
+          },
+          target: { type: "string", enum: ["genes", "genome"], description: "'genes' (default): transcripts, returns genes. 'genome': the assembly, returns loci and the genes there." },
+          sequence_type: { type: "string", enum: ["protein", "nucleotide"], description: "Only if detection would be wrong (e.g. a short peptide made of A/C/G/T letters)." },
+          translated: { type: "boolean", description: "Nucleotide query only: compare at the protein level (tblastx against CDS). Slower; for cross-species searches. Default false." },
+          evalue: { type: "number", description: "E-value threshold. Default 1e-5. Sequences under ~30 nt need about 10, and only near-exact matches are found (this is standard blastn, not a primer search)." },
+          max_hits: { type: "integer", minimum: 1, maximum: BLAST.maxHits, description: `Genes or loci listed per genome. Default ${BLAST.defaultHits}.` },
+          include_alignments: { type: "boolean", description: "Include the aligned sequences of each hit's best HSP. Default false (they are long)." },
+          wait_seconds: { type: "number", minimum: 0, maximum: BLAST.maxWaitS, description: `How long to wait for results before returning complete:false. Default ${BLAST.defaultWaitS}.` },
+        },
+        required: ["sequence", "genomes"],
+      },
+      annotations: { readOnlyHint: true, openWorldHint: true },
+    },
+    handler: tool_blast_search,
   },
 
   resolve_gene_ids: {
