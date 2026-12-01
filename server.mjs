@@ -100,7 +100,7 @@ function siteInstructions(site) {
 // want to inspect transport, protocol versions, and capabilities without an
 // initialize round-trip — modeled on https://pubmed.caseyjhand.com/mcp).
 const SERVER_NAME = "gramene-mcp";
-const SERVER_VERSION = "0.6.4";
+const SERVER_VERSION = "0.7.0";
 const SERVER_DESCRIPTION =
   "MCP server bridging AI agents to the Gramene plant genomics database " +
   "via the public REST API at data.gramene.org. Tools cover gene search, " +
@@ -2501,7 +2501,10 @@ function ensUrl(path, params) {
   const u = new URL(String(path).replace(/^\//, ""), ENS_BASE + "/");
   if (u.href.indexOf(ENS_BASE + "/") !== 0) throw new Error("ensembl: refusing off-origin URL");
   for (const [k, v] of Object.entries(params || {})) {
-    if (v !== undefined && v !== null && v !== false && v !== "") u.searchParams.set(k, String(v));
+    // An array repeats the parameter (feature=gene&feature=variation, so_term=…&so_term=…),
+    // which Ensembl REST reads as a list. Scalars keep their old single-value behaviour.
+    if (Array.isArray(v)) { for (const x of v) if (x !== undefined && x !== null && x !== "") u.searchParams.append(k, String(x)); }
+    else if (v !== undefined && v !== null && v !== false && v !== "") u.searchParams.set(k, String(v));
   }
   u.searchParams.set("content-type", "application/json");
   return u.href;
@@ -2653,6 +2656,244 @@ async function tool_gene_sequence(args, site) {
       "protein/cds responses carry the TRANSCRIPT or TRANSLATION id in 'id'; the id you asked for is echoed in 'query'.",
       "canonical_transcript from /lookup/id has a TRAILING DOT ('SORBI_3004G085600.1.') — strip it before reuse.",
       "this mirror has NO Compara (/info/comparas is empty), so /homology and /genetree do not work: use expand_gene_set for orthologs and paralogs.",
+    ],
+  };
+}
+
+// --- lof_variants_for_gene: predicted loss-of-function VARIANTS in a gene ---
+// Complements vep_for_gene, which answers WHO carries a LoF allele (germplasm, from VEP
+// fields pre-indexed on the gene docs) but not WHICH variants they are. This asks the
+// Ensembl mirror for the variants themselves and classifies them per transcript.
+//
+// Behaviour of the mirror that shapes this, all measured 2026-12-01 on MSD2 (SORBI_3006G095600):
+//  - overlap/region with feature=gene AND feature=variation AND so_term filters returns the
+//    gene record and only the candidate variants in one ~0.3 s call. so_term needs the ontology
+//    db, registered on the mirror the same day; before that it was a 400.
+//  - overlap's consequence_type is the most severe over ALL transcripts: MSD2 has 10 candidates
+//    but only 3 are LoF on the canonical transcript. Hence per-transcript VEP, with canonical=1.
+//  - EVA insertions are stored with start == end instead of start = end + 1. VEP rejects them
+//    singly and SILENTLY DROPS them from a batch. Re-running them by region with end = start - 1
+//    gives consequences identical to their tmp_ twins, so they are repaired, not lost.
+//  - Those EVA insertions duplicate tmp_ study variants at the same position and allele, so
+//    variants are de-duplicated on (start, allele string) and counted once.
+//  - VEP POST of 25 ids takes ~0.6-0.9 s; 100 ids hung past 60 s reproducibly. Batches of 25.
+//  - A species with a core but no variation db returns its genes and silently no variants.
+//    /info/variation/{species} errors in that case, so it is checked first; otherwise "no LoF
+//    variants" and "no data" would look the same. (zea_maysb73 is in this state.)
+const LOF_SO_TERMS = [
+  "transcript_ablation", "splice_acceptor_variant", "splice_donor_variant",
+  "stop_gained", "frameshift_variant", "stop_lost", "start_lost",
+];
+const LOF_MAX_GENES = 10;
+const LOF_VEP_BATCH = 25;
+const LOF_DEFAULT_VARIANTS = 100, LOF_MAX_VARIANTS = 500;
+
+function chunk(a, n) { const out = []; for (let i = 0; i < a.length; i += n) out.push(a.slice(i, i + n)); return out; }
+
+async function ensHasVariation(species) {
+  try {
+    const sources = await ensFetch(`/info/variation/${encodeURIComponent(species)}`, {});
+    return Array.isArray(sources) && sources.length > 0;
+  } catch (e) {
+    // Only a 4xx means "no variation db"; a 5xx, 429, timeout or open breaker is an outage
+    // and must not be reported as absence of data.
+    if (/Ensembl REST HTTP 4(?!29)\d\d/.test(e?.message || "")) return false;
+    throw e;
+  }
+}
+
+// VEP every candidate, repairing the malformed EVA insertions that a batch drops silently.
+// Returns Map(id -> VEP record) and the ids that could not be annotated, with a reason.
+async function lofVep(species, region, variants) {
+  const byId = new Map();
+  for (const ids of chunk(variants.map((v) => v.id), LOF_VEP_BATCH)) {
+    const got = await ensFetch(`/vep/${encodeURIComponent(species)}/id`, {}, { ids, canonical: 1 });
+    for (const r of Array.isArray(got) ? got : []) byId.set(r.id ?? r.input, r);
+  }
+  const dropped = variants.filter((v) => !byId.has(v.id));
+  const repairable = dropped.filter((v) => v.alleles?.[0] === "-" && v.start === v.end);
+  for (const batch of chunk(repairable, LOF_VEP_BATCH)) {
+    const lines = batch.map((v) => `${region} ${v.start} ${v.start - 1} ${v.alleles.join("/")} 1 ${v.id}`);
+    const got = await ensFetch(`/vep/${encodeURIComponent(species)}/region`, {}, { variants: lines, canonical: 1 });
+    for (const r of Array.isArray(got) ? got : []) { r._repaired = true; byId.set(r.id, r); }
+  }
+  const notAnnotated = dropped.filter((v) => !byId.has(v.id)).map((v) => ({
+    id: v.id, location: `${region}:${v.start}`, alleles: (v.alleles || []).join("/"),
+    reason: repairable.includes(v) ? "VEP rejected it even with repaired insertion coordinates" : "VEP returned no record for it",
+  }));
+  return { byId, notAnnotated };
+}
+
+async function lofForGene(doc, consequences, maxVariants) {
+  const { id: geneId, system_name: species, region } = doc;
+  const start = Number(doc.start), end = Number(doc.end);
+  if (!region || !Number.isInteger(start) || !Number.isInteger(end)) {
+    return { gene_id: geneId, species, error: "the index has no coordinates for this gene" };
+  }
+  if (end - start > ENS_MAX_REGION_BP) return { gene_id: geneId, species, error: `gene spans more than ${ENS_MAX_REGION_BP} bp` };
+
+  const feats = await ensFetch(`/overlap/region/${encodeURIComponent(species)}/${encodeURIComponent(region)}:${start}-${end}`,
+                               { feature: ["gene", "variation"], so_term: consequences });
+  // The mirror's own record of the gene must sit where the index says. If it does not, the
+  // index and the mirror are on different assemblies for this species and every variant
+  // position would be meaningless, so refuse rather than guess.
+  const g = feats.find((f) => f.feature_type === "gene" && f.id === geneId);
+  if (!g) return { gene_id: geneId, species, error: `the Ensembl mirror has no gene ${geneId} at ${region}:${start}-${end} — its assembly for ${species} likely differs from this site's` };
+  if (g.start !== start || g.end !== end) {
+    return { gene_id: geneId, species, error: `coordinates differ: index ${region}:${start}-${end}, mirror ${region}:${g.start}-${g.end} — different assemblies` };
+  }
+  const canonical = (g.canonical_transcript || doc.canonical_transcript__attr_s || "").replace(/\.$/, "") || null;  // the mirror adds a trailing dot
+
+  const candidates = feats.filter((f) => f.feature_type === "variation");
+
+  // Zero candidates is ambiguous: no LoF, or no variant data here at all. /info/variation cannot
+  // tell them apart -- oryza_sativa lists an EVA source yet returns no variants of any kind (its
+  // variation db is VCF-backed and the mirror has no VCF config). So when nothing matched, count
+  // every variant in the gene. Any candidate already proves data exists, so only this case pays.
+  let variantsInGene;
+  if (!candidates.length) {
+    try {
+      variantsInGene = (await ensFetch(`/overlap/region/${encodeURIComponent(species)}/${encodeURIComponent(region)}:${start}-${end}`,
+                                       { feature: "variation" })).length;
+    } catch (e) {
+      if (!/larger than/.test(e?.message || "")) throw e;
+      variantsInGene = `more than ${Math.floor(ENS.maxBytes / 270)}`;   // ~270 bytes per variant record
+    }
+  }
+  const { byId, notAnnotated } = candidates.length ? await lofVep(species, region, candidates) : { byId: new Map(), notAnnotated: [] };
+  const cand = new Map(candidates.map((v) => [v.id, v]));
+
+  // Keep a variant only if VEP calls one of the SEARCHED consequences on a transcript of THIS
+  // gene. The so_term prefilter works on the variant's consequences over every transcript, so
+  // it also admits variants whose consequence is on an overlapping neighbouring gene.
+  // (With the default terms -- VEP's HIGH-impact LoF set -- this equals "HIGH on this gene".)
+  const want = new Set(consequences);
+  const hit = (t) => (t.consequence_terms || []).some((x) => want.has(x));
+  const kept = [];
+  let otherGeneOnly = 0;
+  for (const [id, r] of byId) {
+    const txs = (r.transcript_consequences || []).filter((t) => t.gene_id === geneId);
+    const matched = txs.filter(hit);
+    if (!matched.length) { otherGeneOnly++; continue; }
+    const c = cand.get(id) || {};
+    kept.push({
+      id,
+      location: `${r.seq_region_name ?? region}:${r.start}`,
+      alleles: r.allele_string ?? (c.alleles || []).join("/"),
+      source: c.source ?? null,
+      on_canonical_transcript: matched.some((t) => t.canonical === 1),
+      consequences: txs.map((t) => ({
+        transcript_id: t.transcript_id,
+        canonical: t.canonical === 1,
+        impact: t.impact,
+        terms: t.consequence_terms,
+      })),
+      ...(r._repaired && { repaired_coordinates: true }),
+      _key: `${r.start}|${r.allele_string}`,
+    });
+  }
+
+  // One event can be catalogued twice (an EVA rs id and a study tmp_ id); count it once.
+  // Within a duplicate pair the well-formed record leads (a repaired EVA insertion follows its
+  // study twin), so the primary entry has clean coordinates and names the study.
+  const pos = (v) => Number(v.location.split(":")[1]);
+  const groups = new Map();
+  for (const v of kept.sort((a, b) => pos(a) - pos(b) || (!!a.repaired_coordinates - !!b.repaired_coordinates) || a.id.localeCompare(b.id))) {
+    const prim = groups.get(v._key);
+    if (!prim) { groups.set(v._key, v); continue; }
+    (prim.also_ids ||= []).push(v.id);
+    if (v.source && v.source !== prim.source) (prim.also_sources ||= []).push(v.source);
+  }
+  const distinct = [...groups.values()].map(({ _key, ...v }) => v)
+    .sort((a, b) => (b.on_canonical_transcript - a.on_canonical_transcript) || (pos(a) - pos(b)));
+
+  const tally = (vs, f) => vs.reduce((m, v) => { for (const k of f(v)) m[k] = (m[k] || 0) + 1; return m; }, {});
+  const termsOf = (v, canonOnly) => [...new Set(v.consequences.filter((t) => !canonOnly || t.canonical).flatMap((t) => t.terms).filter((x) => want.has(x)))];
+  const onCanon = distinct.filter((v) => v.on_canonical_transcript);
+
+  return {
+    gene_id: geneId,
+    name: doc.name ?? null,
+    species,
+    location: `${region}:${start}-${end}:${doc.strand ?? g.strand}`,
+    canonical_transcript: canonical,
+    // Neutral names: with the default terms these are LoF variants, but a caller may search
+    // other consequences (e.g. missense_variant), and "lof_variants: 69" would then be false.
+    counts: {
+      variants: distinct.length,
+      on_canonical_transcript: onCanon.length,
+      on_other_transcripts_only: distinct.length - onCanon.length,
+      by_consequence: tally(distinct, (v) => termsOf(v, false)),
+      by_consequence_on_canonical: tally(onCanon, (v) => termsOf(v, true)),
+      by_source: tally(distinct, (v) => [v.source ?? "unknown"]),
+      duplicate_ids_merged: kept.length - distinct.length,
+      candidates_not_in_this_gene: otherGeneOnly,
+      ...(variantsInGene !== undefined && { variants_of_any_kind_in_gene: variantsInGene }),
+    },
+    ...(variantsInGene === 0 && {
+      no_variant_data_in_gene: true,
+      coverage_note: `The Ensembl mirror holds no variants of any kind in this gene, so 0 here means no data, not evidence that ${species} lacks such alleles.`,
+    }),
+    variants_listed: Math.min(distinct.length, maxVariants),
+    variants: distinct.slice(0, maxVariants),
+    ...(notAnnotated.length && { not_annotated: notAnnotated }),
+  };
+}
+
+async function tool_lof_variants_for_gene(args, site) {
+  const { gene_ids, consequences = LOF_SO_TERMS, max_variants = LOF_DEFAULT_VARIANTS } = args || {};
+  if (!Array.isArray(gene_ids) || !gene_ids.length) throw new Error("lof_variants_for_gene requires a non-empty 'gene_ids' array");
+  capArray(gene_ids, LOF_MAX_GENES, "gene_ids");
+  for (const g of gene_ids) if (typeof g !== "string" || !g || g.length > 128) throw new Error("gene_ids must be non-empty strings");
+  if (!Array.isArray(consequences) || !consequences.length || consequences.some((c) => typeof c !== "string" || !/^[a-z0-9_]{1,64}$/.test(c))) {
+    throw new Error("lof_variants_for_gene: 'consequences' must be a non-empty array of Sequence Ontology term names, e.g. ['stop_gained']");
+  }
+  if (!Number.isInteger(max_variants) || max_variants < 0 || max_variants > LOF_MAX_VARIANTS) {
+    throw new Error(`lof_variants_for_gene: max_variants must be an integer from 0 to ${LOF_MAX_VARIANTS}`);
+  }
+
+  const ids = [...new Set(gene_ids)];
+  const res = await searchFetch(site, {
+    q: `id:(${ids.map(solrEscapeValue).join(" OR ")})`,
+    fl: "id,name,system_name,region,start,end,strand,canonical_transcript__attr_s",
+    rows: ids.length,
+  });
+  const docs = new Map((res.response?.docs || []).map((d) => [d.id, d]));
+  const notInIndex = ids.filter((g) => !docs.has(g));
+
+  const hasVar = new Map();
+  const genes = [], noVariationData = [];
+  for (const g of ids) {
+    const doc = docs.get(g);
+    if (!doc) continue;
+    const sp = doc.system_name;
+    if (!hasVar.has(sp)) hasVar.set(sp, await ensHasVariation(sp));
+    if (!hasVar.get(sp)) { noVariationData.push({ gene_id: g, species: sp }); continue; }
+    try {
+      genes.push(await lofForGene(doc, consequences, max_variants));
+    } catch (e) {
+      if (/circuit open/i.test(e?.message || "")) throw e;
+      genes.push({ gene_id: g, species: sp, error: e?.message || String(e) });
+    }
+  }
+  if (!genes.length && !noVariationData.length) {
+    throw new Error(`lof_variants_for_gene: none of ${ids.join(", ")} is in this site's index — find the stable id with solr_suggest or resolve_gene_ids`);
+  }
+
+  return {
+    consequences_searched: consequences,
+    genes,
+    ...(noVariationData.length && {
+      no_variation_data: noVariationData,
+      no_variation_note: "The Ensembl mirror has no variation database for these species, so absence of variants here means no data, not no LoF.",
+    }),
+    ...(notInIndex.length && { not_in_index: notInIndex }),
+    notes: [
+      "A variant is listed when VEP calls one of consequences_searched on a transcript of the gene. The default terms are VEP's HIGH-impact loss-of-function set; there is no LOFTEE filtering, so e.g. a stop_gained in the last exon is not downgraded.",
+      "on_canonical_transcript is the headline call; a variant that hits only an alternative transcript is listed but counted separately (counts.on_other_transcripts_only).",
+      "no_variant_data_in_gene means the mirror has no variants of any kind there: report it as a data gap, never as 'no LoF alleles'.",
+      "For WHICH germplasm accessions carry these alleles (and seed-order links), call vep_for_gene with the same gene_ids.",
+      "Variant ids: rs… are EVA; tmp_<chr>_<pos>_<ref>_<alt> are study imports such as EMS mutant libraries (see 'source'). An event catalogued under both is listed once, with the other id in also_ids.",
     ],
   };
 }
@@ -2965,6 +3206,59 @@ const TOOL_REGISTRY = {
       },
     },
     handler: tool_gene_sequence,
+  },
+
+  lof_variants_for_gene: {
+    definition: {
+      name: "lof_variants_for_gene",
+      title: "Loss-of-function variants in a gene",
+      description: [
+        "List the predicted loss-of-function VARIANTS in one or more genes: stop-gained,",
+        "frameshift, splice acceptor/donor, start/stop lost and transcript ablation, each with",
+        "its position, alleles, source study and per-transcript VEP consequence.",
+        "",
+        "Use for: \"what LoF variants are in MSD2?\", \"is there a stop-gained in this gene?\",",
+        "\"which EMS mutations knock out SORBI_3006G095600?\". Pass stable gene ids — for a",
+        "symbol such as MSD2, find the id first with solr_suggest or gene_search.",
+        "",
+        "How to read it: on_canonical_transcript marks variants that are LoF on the canonical",
+        "transcript (the headline count); variants that are LoF only on an alternative",
+        "transcript are listed but counted separately. Each distinct event is counted once even",
+        "when two catalogues hold it (an EVA rs id and a study tmp_ id) — see also_ids.",
+        "no_variant_data_in_gene: true means the mirror holds no variants of any kind in that",
+        "gene — a data gap, not evidence the gene has no LoF alleles.",
+        "",
+        "Companion tool: vep_for_gene answers WHICH germplasm accessions carry LoF alleles",
+        "(with seed-order links); this tool answers WHICH variants they are. Use both for",
+        "\"LoF variants in X and lines I can order\".",
+        "",
+        "Coverage: in practice this is sorghum_bicolor (BTx623), whose variation spans EVA, EMS",
+        "mutant libraries and diversity panels. Most other genomes have no variation data on the",
+        "mirror (no_variation_data); rice lists a source but currently serves no variants",
+        "(no_variant_data_in_gene). Both mean no data, not no LoF. Genes whose index",
+        "coordinates disagree with the mirror's assembly are reported with an error, not guessed.",
+      ].join("\n"),
+      inputSchema: {
+        type: "object",
+        properties: {
+          gene_ids: {
+            type: "array", items: { type: "string" }, minItems: 1, maxItems: LOF_MAX_GENES,
+            description: `Gene stable IDs (max ${LOF_MAX_GENES}), e.g. ['SORBI_3006G095600'].`,
+          },
+          consequences: {
+            type: "array", items: { type: "string" },
+            description: `Sequence Ontology consequence names to search for. Default: ${LOF_SO_TERMS.join(", ")}.`,
+          },
+          max_variants: {
+            type: "integer", minimum: 0, maximum: LOF_MAX_VARIANTS,
+            description: `Variants listed per gene (default ${LOF_DEFAULT_VARIANTS}); counts always cover all of them. 0 = counts only.`,
+          },
+        },
+        required: ["gene_ids"],
+      },
+      annotations: { readOnlyHint: true, openWorldHint: true },
+    },
+    handler: tool_lof_variants_for_gene,
   },
 
   resolve_gene_ids: {
@@ -4236,7 +4530,16 @@ solr_search(q: "homology__within_species_paralog:{{gene_id}}",
 vep_for_gene(gene_ids: [{{gene_ids}}])
 \`\`\`
 
-## (Optional) Step 2 — Combine with pathway / expression context
+## Step 2 — The variants themselves
+\`\`\`
+lof_variants_for_gene(gene_ids: [{{gene_ids}}])
+\`\`\`
+Gives each LoF variant's position, alleles, source study and per-transcript consequence.
+Lead with \`counts.on_canonical_transcript\`: a variant that is LoF only on an alternative
+transcript is weaker evidence of a null allele. Match its \`source\` (e.g. an EMS study) to the
+study groups from Step 1 to say which ordered line carries which mutation.
+
+## (Optional) Step 3 — Combine with pathway / expression context
 \`\`\`
 # Narrow to candidate genes by pathway first
 solr_search(fq: ["pathways__ancestors:<N>", "taxonomy__ancestors:4558"],
@@ -4263,6 +4566,8 @@ expression_for_genes(gene_ids: [...], po_terms: [<tissue PO IDs>])
 - \`genebank_url\` → direct link to order seed (ARS-GRIN, IRRI, ICRISAT).
 
 ## Fallbacks
+- \`no_variation_data\` or \`no_variant_data_in_gene\` from lof_variants_for_gene → the mirror
+  has no variant data there. Say so; never report it as "no LoF alleles".
 - 0 LOF accessions → report explicitly. The gene may be essential (LOF never
   recovered), not yet surveyed, or outside the species where VEP data is
   dense. VEP coverage is richest for sorghum.`,

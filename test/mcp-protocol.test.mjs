@@ -80,6 +80,7 @@ describe("MCP protocol", () => {
       "gene_tree_view",
       "genes_in_region",
       "kb_relations",
+      "lof_variants_for_gene",
       "mongo_find",
       "mongo_list_collections",
       "mongo_lookup_by_ids",
@@ -1415,5 +1416,95 @@ describe("SorghumBase v11 tools", () => {
     assert.ok(text.length <= 220000, `result was ${text.length} bytes`);
     const parsed = JSON.parse(text);
     assert.ok(parsed._truncated, "expected a _truncated note");
+  });
+});
+
+// ─── lof_variants_for_gene ───────────────────────────────────────────
+// Live data from the Ensembl mirror (data.gramene.org/pansite-ensembl-115) via the sorghum
+// site. Expected values for MSD2 (SORBI_3006G095600) were derived by hand on 2026-12-01 from
+// overlap + per-transcript VEP: 3 LoF on the canonical transcript (2 stop_gained, 1
+// splice_acceptor, all EMS), 4 frameshifts on transcript .2 only, and 3 EVA insertions with
+// malformed coordinates that duplicate SAP study variants and must be repaired and merged.
+
+async function rpcAt(site, method, params = {}) {
+  const res = await fetch(`${BASE.replace(/\/$/, "")}/${site}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: nextId++, method, params }),
+  });
+  assert.equal(res.status, 200, `HTTP ${res.status} for ${method} on ${site}`);
+  return res.json();
+}
+const lof = (site, args) => rpcAt(site, "tools/call", { name: "lof_variants_for_gene", arguments: args });
+
+describe("lof_variants_for_gene", () => {
+  it("is listed, requires gene_ids, and is read-only", async () => {
+    const tool = (await rpc("tools/list")).result.tools.find((t) => t.name === "lof_variants_for_gene");
+    assert.ok(tool, "Expected lof_variants_for_gene in tools/list");
+    assert.deepEqual(tool.inputSchema.required, ["gene_ids"]);
+    assert.equal(tool.annotations?.readOnlyHint, true);
+  });
+
+  it("missing gene_ids and a malformed consequence name are errors", async () => {
+    for (const args of [{}, { gene_ids: [REAL.geneId], consequences: ["Stop Gained"] }]) {
+      const res = await lof("sorghum_v11", args);
+      assert.ok(res.error || res.result?.isError, `Expected an error for ${JSON.stringify(args)}`);
+    }
+  });
+
+  it("MSD2: canonical-transcript LoF separated from alternative-transcript-only", async () => {
+    const data = toolResult(await lof("sorghum_v11", { gene_ids: [REAL.geneId] }));
+    const g = data.genes[0];
+    assert.equal(g.gene_id, REAL.geneId);
+    assert.equal(g.species, "sorghum_bicolor");
+    assert.equal(g.canonical_transcript, "SORBI_3006G095600.1", "trailing dot from the mirror must be stripped");
+    assert.equal(g.counts.on_canonical_transcript, 3);
+    assert.equal(g.counts.on_other_transcripts_only, 4);
+    assert.equal(g.counts.variants, 7);
+    assert.deepEqual(g.counts.by_consequence_on_canonical, { stop_gained: 2, splice_acceptor_variant: 1 });
+    // canonical hits come first, and each really has a searched term on the canonical transcript
+    const canon = g.variants.filter((v) => v.on_canonical_transcript);
+    assert.deepEqual(g.variants.slice(0, 3).map((v) => v.id), canon.map((v) => v.id));
+    for (const v of canon) {
+      const t = v.consequences.find((c) => c.canonical);
+      assert.ok(t && t.terms.some((x) => data.consequences_searched.includes(x)), `${v.id}: no searched term on canonical`);
+    }
+    assert.ok(!g.not_annotated, "every candidate should be annotated after insertion repair");
+  });
+
+  it("MSD2: malformed EVA insertions are repaired and merged into their study twins", async () => {
+    const g = toolResult(await lof("sorghum_v11", { gene_ids: [REAL.geneId] })).genes[0];
+    assert.equal(g.counts.duplicate_ids_merged, 3);
+    const also = g.variants.flatMap((v) => v.also_ids || []);
+    for (const rs of ["rs5437818934", "rs5437819023", "rs5437638778"]) {
+      assert.ok(also.includes(rs), `${rs} should be merged as a duplicate, not listed or dropped`);
+    }
+    for (const v of g.variants.filter((x) => x.also_ids)) {
+      assert.ok(v.id.startsWith("tmp_"), `the well-formed study record should lead the pair, got ${v.id}`);
+    }
+  });
+
+  it("a gene with variants but no LoF reports how many variants it has", async () => {
+    const g = toolResult(await lof("sorghum_v11", { gene_ids: ["SORBI_3006G095000"], max_variants: 0 })).genes[0];
+    assert.equal(g.counts.variants, 0);
+    assert.ok(g.counts.variants_of_any_kind_in_gene > 0, "expected the any-kind count when nothing matched");
+    assert.ok(!g.no_variant_data_in_gene);
+  });
+
+  it("no data is reported as no data, never as 'no LoF'", async () => {
+    // rice: a variation source is listed but no variants are served
+    const rice = toolResult(await lof("oryza_v9", { gene_ids: ["Os01g0100100"] })).genes[0];
+    assert.equal(rice.no_variant_data_in_gene, true);
+    assert.equal(rice.counts.variants_of_any_kind_in_gene, 0);
+    // maize: no variation db at all on the mirror
+    const maize = toolResult(await lof("v70", { gene_ids: ["Zm00001eb000010"] }));
+    assert.deepEqual(maize.no_variation_data, [{ gene_id: "Zm00001eb000010", species: "zea_mays" }]);
+  });
+
+  it("unknown ids are reported alongside real ones; max_variants:0 keeps the counts", async () => {
+    const data = toolResult(await lof("sorghum_v11", { gene_ids: ["NOT_A_GENE_123", REAL.geneId], max_variants: 0 }));
+    assert.deepEqual(data.not_in_index, ["NOT_A_GENE_123"]);
+    assert.equal(data.genes[0].variants.length, 0);
+    assert.equal(data.genes[0].counts.variants, 7);
   });
 });
