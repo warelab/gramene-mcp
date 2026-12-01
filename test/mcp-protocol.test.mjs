@@ -92,6 +92,7 @@ describe("MCP protocol", () => {
       "solr_search",
       "solr_search_bool",
       "solr_suggest",
+      "synteny_blocks",
       "variant_genes",
       "vep_for_gene",
     ]);
@@ -1617,5 +1618,98 @@ describe("blast_search", () => {
     assert.match(cajanus.error, /no cds\.all BLAST database on disk/);
     // v69's index has no transcript ids: said so, rather than blaming the database
     assert.match(rice.warning, /does not record transcript ids/);
+  });
+});
+
+// ─── synteny_blocks ──────────────────────────────────────────────────
+// Live data: the `synteny` collection of each site, loaded from its compara database
+// (gramene-mongodb/synteny/load.js). Expected values are the sorghum site's as of 2026-12-01:
+// MSD2 (SORBI_3006G095600, chr 6) lies in one block with rice chr 4 and in two with maize B73
+// (chr 10 collinear, chr 2 inverted — maize's duplicated genome).
+
+const synteny = (site, args) => rpcAt(site, "tools/call", { name: "synteny_blocks", arguments: args });
+
+describe("synteny_blocks", () => {
+  it("is listed and read-only", async () => {
+    const tool = (await rpc("tools/list")).result.tools.find((x) => x.name === "synteny_blocks");
+    assert.ok(tool, "Expected synteny_blocks in tools/list");
+    assert.equal(tool.annotations?.readOnlyHint, true);
+  });
+
+  it("rejects ambiguous or incomplete arguments", async () => {
+    const cases = [
+      [{}, /exactly one of/],
+      [{ gene_id: "X", genome: "sorghum_bicolor" }, /exactly one of/],
+      [{ genome: "sorghum" }, /not a genome of this site.*did you mean/],
+      [{ genome: "sorghum_bicolor", region: "6", start: 10 }, /start and end must be integers/],
+      [{ genome: "sorghum_bicolor", target_genomes: ["nope"] }, /not genomes of this site: nope/],
+      [{ gene_id: "NOT_A_GENE_123" }, /not in this site's index/],
+    ];
+    for (const [args, want] of cases) {
+      const res = await synteny("sorghum_v11", args);
+      assert.ok(res.error || res.result?.isError, `Expected an error for ${JSON.stringify(args)}`);
+      assert.match(errText(res), want);
+    }
+  });
+
+  it("a gene's blocks: partner interval and orientation, both maize copies", async () => {
+    const d = toolResult(await synteny("sorghum_v11", { gene_id: REAL.geneId, target_genomes: ["oryza_sativa", "zea_maysb73"] }));
+    assert.equal(d.mode, "blocks");
+    assert.equal(d.genome, "sorghum_bicolor");
+    assert.equal(d.region, "6");
+    assert.deepEqual(d.target_genomes_found, ["oryza_sativa", "zea_maysb73"]);
+    for (const b of d.blocks) {
+      assert.equal(b.contains_query, true);
+      assert.ok(b.query.start <= d.start && b.query.end >= d.end, "the block must cover the gene");
+    }
+    const rice = d.blocks.filter((b) => b.target_genome === "oryza_sativa");
+    assert.equal(rice.length, 1);
+    assert.equal(rice[0].target.region, "4");
+    const maize = d.blocks.filter((b) => b.target_genome === "zea_maysb73");
+    assert.deepEqual(maize.map((b) => `${b.target.region}:${b.orientation}`).sort(), ["10:collinear", "2:inverted"]);
+  });
+
+  it("a region gives the same blocks as the gene inside it", async () => {
+    const byGene = toolResult(await synteny("sorghum_v11", { gene_id: REAL.geneId, target_genomes: ["oryza_sativa"] }));
+    const byRegion = toolResult(await synteny("sorghum_v11", { genome: "sorghum_bicolor", region: "6", start: byGene.start, end: byGene.end, target_genomes: ["oryza_sativa"] }));
+    assert.deepEqual(byRegion.blocks.map((b) => b.block), byGene.blocks.map((b) => b.block));
+  });
+
+  it("genome alone lists partners; with a target, the chromosome correspondence", async () => {
+    const p = toolResult(await synteny("sorghum_v11", { genome: "sorghum_bicolor" }));
+    assert.equal(p.mode, "partners");
+    const rice = p.partners.find((x) => x.genome === "oryza_sativa");
+    assert.ok(rice && rice.blocks > 100, "BTx623 should have blocks with rice");
+    const c = toolResult(await synteny("sorghum_v11", { genome: "sorghum_bicolor", target_genomes: ["oryza_sativa"] }));
+    assert.equal(c.mode, "correspondence");
+    const t = c.targets[0];
+    assert.equal(t.blocks, rice.blocks, "the pair total must agree with the partner count");
+    const pair = (r, tr) => t.correspondence.find((x) => x.region === r && x.target_region === tr);
+    for (const [sb, os] of [["3", "1"], ["4", "2"], ["10", "6"]]) assert.ok(pair(sb, os), `sorghum ${sb} ~ rice ${os} is a known correspondence`);
+    for (const x of t.correspondence) assert.ok(x.collinear_blocks + x.inverted_blocks <= x.blocks);
+    assert.ok(t.correspondence.some((x) => x.inverted_blocks > 0) && t.correspondence.some((x) => x.collinear_blocks > 0), "orientation must be recorded, not all one value");
+  });
+
+  it("tells missing data from a real gap", async () => {
+    // a genome with no synteny computed at all
+    const none = toolResult(await synteny("sorghum_v11", { genome: "sorghum_bicolort2tagi", region: "1", start: 1000000, end: 1100000 }));
+    assert.equal(none.no_synteny_for_genome, true);
+    assert.equal(none.n_blocks, 0);
+    // two non-reference lines are not partners of each other; BTx623 is
+    const part = toolResult(await synteny("sorghum_v11", { genome: "sorghum_353", region: "6", start: 40000000, end: 40100000, target_genomes: ["sorghum_leoti", "sorghum_bicolor"] }));
+    assert.deepEqual(part.no_synteny_with_target, ["sorghum_leoti"]);
+    assert.deepEqual(part.target_genomes_found, ["sorghum_bicolor"]);
+    assert.ok(part.partners_available.includes("sorghum_bicolor"));
+    // a partner exists but the interval is outside its blocks
+    const gap = toolResult(await synteny("sorghum_v11", { genome: "sorghum_bicolor", region: "6", start: 1, end: 2000, target_genomes: ["oryza_sativa"] }));
+    assert.equal(gap.n_blocks, 0);
+    assert.ok(!gap.no_synteny_for_genome && !gap.no_synteny_with_target);
+    assert.match(gap.notes[0], /real gap/);
+  });
+
+  it("a site without synteny data says so", async () => {
+    const res = await synteny("oryza_v9", { genome: "oryza_sativa" });
+    assert.ok(res.error || res.result?.isError);
+    assert.match(errText(res), /has no synteny data/);
   });
 });
