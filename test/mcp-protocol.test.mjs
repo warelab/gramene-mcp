@@ -73,6 +73,7 @@ describe("MCP protocol", () => {
     const res = await rpc("tools/list");
     const names = res.result.tools.map((t) => t.name).sort();
     assert.deepEqual(names, [
+      "blast_search",
       "expand_gene_set",
       "expression_for_genes",
       "gene_search",
@@ -1506,5 +1507,115 @@ describe("lof_variants_for_gene", () => {
     assert.deepEqual(data.not_in_index, ["NOT_A_GENE_123"]);
     assert.equal(data.genes[0].variants.length, 0);
     assert.equal(data.genes[0].counts.variants, 7);
+  });
+});
+
+// ─── blast_search ────────────────────────────────────────────────────
+// Needs the gramene-blast service behind the MCP under test (GRAMENE_BLAST_BASE). When it is
+// not reachable the live tests skip themselves; argument validation is tested regardless.
+// Expected values are for MSD2 (SORBI_3006G095600), a lipoxygenase on sorghum chr 6.
+
+const blast = (site, args) => rpcAt(site, "tools/call", { name: "blast_search", arguments: args });
+const errText = (res) => res.error?.message || res.result?.content?.[0]?.text || "";
+let msd2Protein;
+async function msd2() {
+  if (!msd2Protein) {
+    const d = toolResult(await rpcAt("sorghum_v11", "tools/call", { name: "gene_sequence", arguments: { gene_ids: [REAL.geneId], type: "protein" } }));
+    msd2Protein = d.sequences[0].seq;
+  }
+  return msd2Protein;
+}
+// run a search; skip the test when the BLAST service is not there
+async function search(t, site, args) {
+  const res = await blast(site, args);
+  if (/not reachable/.test(errText(res))) { t.skip("gramene-blast is not reachable from the MCP under test"); return null; }
+  return toolResult(res);
+}
+
+describe("blast_search", () => {
+  it("is listed with sequence and genomes required", async () => {
+    const tool = (await rpc("tools/list")).result.tools.find((x) => x.name === "blast_search");
+    assert.ok(tool, "Expected blast_search in tools/list");
+    assert.deepEqual(tool.inputSchema.required, ["sequence", "genomes"]);
+  });
+
+  it("rejects bad input before anything is submitted", async () => {
+    const cases = [
+      [{ sequence: "ACGT", genomes: ["sorghum_bicolor"] }, /minimum is 12/],
+      [{ sequence: ">a\nMKVLAAGIVGLL\n>b\nMKLLAAGIVGLL", genomes: ["sorghum_bicolor"] }, /one sequence per call/],
+      [{ sequence: "MKVLAAGIVGLLLAQWRSSE", genomes: ["a", "b", "c", "d", "e"] }, /at most 4/],
+      [{ sequence: "MKVLAAGIVGLLLAQWRSSE", genomes: ["sorghum_bicolor"], translated: true }, /nucleotide queries only/],
+      [{ sequence: "ACGTACGTACGTACGTACGT", genomes: ["sorghum_bicolor"], translated: true, target: "genome" }, /too slow/],
+      [{ sequence: "MKVLAAGIVGLLLAQWRSSE", genomes: ["sorghum"] }, /not a genome of this site.*did you mean/],
+    ];
+    for (const [args, want] of cases) {
+      const res = await blast("sorghum_v11", args);
+      assert.ok(res.error || res.result?.isError, `Expected an error for ${JSON.stringify(args)}`);
+      assert.match(errText(res), want);
+    }
+  });
+
+  it("a protein finds its own gene first, as tblastn against CDS, transcripts collapsed", async (t) => {
+    const d = await search(t, "sorghum_v11", { sequence: await msd2(), genomes: ["sorghum_bicolor"] });
+    if (!d) return;
+    assert.equal(d.program, "tblastn");
+    assert.equal(d.database, "cds.all");
+    assert.equal(d.complete, true);
+    const s = d.searches[0];
+    assert.equal(s.assembly, "Sorghum_bicolor_NCBIv3");
+    const top = s.hits[0];
+    assert.equal(top.gene_id, REAL.geneId);
+    assert.equal(top.identity_pct, 100);
+    assert.equal(top.query_coverage_pct, 100);
+    assert.deepEqual([...top.transcripts_hit].sort(), ["SORBI_3006G095600.1", "SORBI_3006G095600.2"]);
+    assert.ok(s.hits.every((h) => h.gene_id), "every hit should map to a gene on this site");
+    assert.equal(new Set(s.hits.map((h) => h.gene_id)).size, s.hits.length, "one entry per gene");
+  });
+
+  it("target:'genome' returns the gene's locus with the gene annotated there", async (t) => {
+    const d = await search(t, "sorghum_v11", { sequence: await msd2(), genomes: ["sorghum_bicolor"], target: "genome", max_hits: 3, wait_seconds: 80 });
+    if (!d) return;
+    assert.equal(d.database, "dna.toplevel");
+    const top = d.searches[0].loci[0];
+    assert.equal(top.region, "6");
+    assert.equal(top.strand, 1);
+    assert.ok(top.start >= 46566240 && top.end <= 46571064, `locus ${top.start}-${top.end} should lie inside MSD2`);
+    assert.ok(top.n_hsps > 1, "the exons should chain into one locus");
+    assert.equal(top.query_coverage_pct, 100);
+    assert.deepEqual(top.genes.map((g) => g.gene_id), [REAL.geneId]);
+  });
+
+  it("a directory holding several assemblies resolves through maps.assembly_default", async (t) => {
+    const d = await search(t, "v70", { sequence: await msd2(), genomes: ["hordeum_vulgare"], max_hits: 2 });
+    if (!d) return;
+    const s = d.searches[0];
+    assert.equal(s.assembly, "MorexV3_pseudomolecules_assembly");
+    assert.equal(s.status, "FINISHED");
+    assert.match(s.hits[0].gene_id, /^HORVU\.MOREX\.r3\./);
+  });
+
+  it("an unfinished search is resumed by an identical call, not resubmitted", async (t) => {
+    // a fresh evalue makes this a job no earlier test ran
+    const args = { sequence: await msd2(), genomes: ["sorghum_bicolor"], target: "genome", evalue: 0.00037, wait_seconds: 0 };
+    const first = await search(t, "sorghum_v11", args);
+    if (!first) return;
+    const job = first.searches[0].job_id;
+    assert.ok(job);
+    if (!first.complete) assert.match(first.next, /EXACTLY the same arguments/);
+    const again = toolResult(await blast("sorghum_v11", { ...args, wait_seconds: 80 }));
+    assert.equal(again.searches[0].job_id, job, "same arguments must map to the same job");
+    assert.equal(again.complete, true);
+    assert.ok(again.searches[0].n_loci > 0);
+  });
+
+  it("a genome with no database on disk is an error entry beside real results", async (t) => {
+    const d = await search(t, "v69", { sequence: await msd2(), genomes: ["oryza_sativa", "cajanus_cajan"], max_hits: 1 });
+    if (!d) return;
+    const [rice, cajanus] = d.searches;
+    assert.equal(rice.status, "FINISHED");
+    assert.equal(cajanus.status, "ERROR");
+    assert.match(cajanus.error, /no cds\.all BLAST database on disk/);
+    // v69's index has no transcript ids: said so, rather than blaming the database
+    assert.match(rice.warning, /does not record transcript ids/);
   });
 });

@@ -63,6 +63,9 @@ module.exports = {
         ]),
         MCP_HOST: "squam.cshl.edu",
         MCP_PORT: "11065",
+        // gramene-blast (the Ensembl browsers' BLAST backend) runs on this host; blast_search
+        // calls it directly. It has no public route.
+        GRAMENE_BLAST_BASE: "http://localhost:2502",
         MCP_ALLOWED_ORIGINS: "http://localhost:3000,http://127.0.0.1:3000",
       },
     },
