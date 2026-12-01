@@ -100,7 +100,7 @@ function siteInstructions(site) {
 // want to inspect transport, protocol versions, and capabilities without an
 // initialize round-trip — modeled on https://pubmed.caseyjhand.com/mcp).
 const SERVER_NAME = "gramene-mcp";
-const SERVER_VERSION = "0.8.0";
+const SERVER_VERSION = "0.9.0";
 const SERVER_DESCRIPTION =
   "MCP server bridging AI agents to the Gramene plant genomics database " +
   "via the public REST API at data.gramene.org. Tools cover gene search, " +
@@ -635,6 +635,10 @@ const COLLECTIONS = [
   "genes", "genetrees", "maps", "domains", "taxonomy",
   "GO", "PO", "TO", "qtls", "pathways",
   "expression", "assays", "experiments", "germplasm",
+  // Synteny blocks from the site's compara database, one document per block per side. Present on
+  // sites whose compara has synteny (not rice). Prefer the synteny_blocks tool, which does the
+  // overlap query; this is for reading a block by its number (filter {block: N}).
+  "synteny",
   // Rich per-gene expression summary: the Mongo source behind the expr_*__attr_*
   // search fields (tau, max_tpm, breadth, per_organ, activated_by/repressed_by).
   // Use gene_search to FIND genes by those values; this to READ one gene's profile.
@@ -2965,7 +2969,7 @@ async function blastGenomes(site) {
   for (const m of Array.isArray(maps) ? maps : []) {
     if (m.type === "genome" && m.system_name) byName.set(m.system_name, { map: m._id, display_name: m.display_name ?? null, assembly: m.assembly_default ?? null });
   }
-  if (!byName.size) throw new Error(`blast_search: site ${site.id} returned no genome maps`);
+  if (!byName.size) throw new Error(`site ${site.id} returned no genome maps`);
   blastState.maps.set(site.id, { byName, expires: Date.now() + BLAST.mapsTtlMs });
   return byName;
 }
@@ -3242,6 +3246,174 @@ async function tool_blast_search(args, site) {
       include_alignments ? "Runs of X (protein) or N (DNA) in an aligned query are low-complexity sequence masked by the search filter, not unknown residues in the input." : null,
     ].filter(Boolean),
   };
+}
+
+// --- synteny_blocks: synteny blocks from the site's `synteny` collection ---------
+// The Ensembl REST API has no synteny endpoint, so the blocks of each site's compara database
+// are loaded into mongo (gramene-mongodb/synteny/load.js) and served at /synteny. A block is a
+// pair of intervals, one in each of two genomes; every block is stored from both sides, so a
+// query about either genome finds it. /synteny?l=<map>:<region>:<start>:<end> is an overlap
+// query; top-level fields are equality filters, and a repeated one is an $in.
+// What the data is like (surveyed 2026-12-01), because it shapes the answers:
+//  - Pairs are stars around references, not all-vs-all. On the sorghum site each genome pairs
+//    with BTx623, maize B73 and rice; on the maize site with B73, sorghum, rice and Arabidopsis;
+//    on the grapevine site ONLY with Arabidopsis and tomato (no Vitis-Vitis pairs).
+//  - Many genomes have none (97 of 128 on the sorghum site), and the rice site has no synteny
+//    at all. So "no blocks" has three different meanings, which are told apart below.
+//  - Block size varies a lot (median side 0.1 Mb on grapevine, 0.8 Mb on v70, up to 413 Mb), so
+//    a block locates a region, not a gene: no position inside a block is interpolated here.
+const SYNTENY = { defaultBlocks: 50, maxBlocks: 300, maxTargets: 10, partnersTtlMs: 600_000, summaryRows: 40 };
+const syntenyState = { partners: new Map() };
+
+async function syntenyGet(site, params) {
+  try {
+    return await apiGet(site, "/synteny", { rows: -1, ...params });
+  } catch (e) {
+    if (/HTTP 4\d\d on \/synteny/.test(e?.message || "")) {
+      throw new Error(`synteny_blocks: site ${site.id} has no synteny data (its API does not serve /synteny)`);
+    }
+    throw e;
+  }
+}
+
+// which genomes this genome has blocks with, and how many (cached: it reads every block of the genome)
+async function syntenyPartners(site, genome) {
+  const key = `${site.id}|${genome}`;
+  const hit = syntenyState.partners.get(key);
+  if (hit && hit.expires > Date.now()) return hit.value;
+  const docs = await syntenyGet(site, { system_name: genome, fl: "target_system_name" });
+  const counts = new Map();
+  for (const d of docs) counts.set(d.target_system_name, (counts.get(d.target_system_name) || 0) + 1);
+  const value = [...counts].map(([g, blocks]) => ({ genome: g, blocks })).sort((a, b) => b.blocks - a.blocks || a.genome.localeCompare(b.genome));
+  syntenyState.partners.set(key, { value, expires: Date.now() + SYNTENY.partnersTtlMs });
+  return value;
+}
+
+const syntenySide = (s) => ({ region: s.region, start: s.start, end: s.end, strand: s.strand, length: s.end - s.start + 1 });
+
+async function tool_synteny_blocks(args, site) {
+  const { gene_id, genome, region, start, end, target_genomes, max_blocks = SYNTENY.defaultBlocks } = args || {};
+  if (!!gene_id === !!genome) throw new Error("synteny_blocks: pass exactly one of 'gene_id' or 'genome' (a system_name)");
+  if (!Number.isInteger(max_blocks) || max_blocks < 1 || max_blocks > SYNTENY.maxBlocks) throw new Error(`synteny_blocks: max_blocks must be an integer from 1 to ${SYNTENY.maxBlocks}`);
+  if (target_genomes !== undefined) {
+    if (!Array.isArray(target_genomes) || !target_genomes.length || target_genomes.some((t) => typeof t !== "string" || !t)) throw new Error("synteny_blocks: target_genomes must be a non-empty array of system_names");
+    capArray(target_genomes, SYNTENY.maxTargets, "target_genomes");
+  }
+  const hasRegion = region !== undefined || start !== undefined || end !== undefined;
+  if (gene_id && hasRegion) throw new Error("synteny_blocks: region/start/end go with 'genome', not with 'gene_id'");
+  if (hasRegion) {
+    if (typeof region !== "string" && typeof region !== "number") throw new Error("synteny_blocks: 'region' (chromosome or scaffold name) is required with start/end");
+    if (String(region).includes(":")) throw new Error("synteny_blocks: region names containing ':' are not supported");
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start) throw new Error("synteny_blocks: start and end must be integers with 1 <= start <= end");
+  }
+
+  const known = await blastGenomes(site);          // system_name -> { map, display_name, assembly }
+  let query, gene = null;
+  if (gene_id) {
+    const res = await searchFetch(site, { q: `id:${solrEscapeValue(gene_id)}`, fl: "id,name,system_name,map,region,start,end,strand", rows: 1 });
+    const d = res.response?.docs?.[0];
+    if (!d) throw new Error(`synteny_blocks: gene ${gene_id} is not in this site's index — find the stable id with solr_suggest or resolve_gene_ids`);
+    gene = { id: d.id, name: d.name ?? null, strand: d.strand };
+    query = { genome: d.system_name, map: d.map, region: String(d.region), start: d.start, end: d.end };
+  } else {
+    const g = known.get(genome);
+    if (!g) {
+      const near = [...known.keys()].filter((k) => k.includes(String(genome).toLowerCase())).slice(0, 6);
+      throw new Error(`synteny_blocks: '${genome}' is not a genome of this site${near.length ? ` — did you mean ${near.join(", ")}?` : "; list them with mongo_find(collection:'maps') and use system_name"}`);
+    }
+    query = { genome, map: g.map, ...(hasRegion && { region: String(region), start, end }) };
+  }
+  const unknownTargets = (target_genomes || []).filter((t) => !known.has(t));
+  if (unknownTargets.length) throw new Error(`synteny_blocks: not genomes of this site: ${unknownTargets.join(", ")}`);
+  const targetFilter = target_genomes ? { target_system_name: [...new Set(target_genomes)] } : {};
+  const assembly = known.get(query.genome)?.assembly ?? null;
+  const head = { genome: query.genome, assembly, map: query.map, ...(gene && { gene }) };
+  const dataNotes = [
+    "Synteny on this site is reference-centred: a genome usually has blocks with a few reference genomes, not with every other genome. See 'partners' (call with only 'genome') for what exists.",
+  ];
+
+  // ---- mode 1: which genomes does this genome have synteny with ----
+  if (!gene && !hasRegion && !target_genomes) {
+    const partners = await syntenyPartners(site, query.genome);
+    return {
+      mode: "partners", ...head, n_partners: partners.length, partners,
+      ...(!partners.length && { no_synteny_for_genome: true }),
+      notes: [partners.length ? "Each entry is a genome with synteny blocks against this one. Add target_genomes for the chromosome correspondence, or region/start/end (or a gene_id) for the blocks at a locus."
+                              : `No synteny blocks were computed for ${query.genome} on this site. That is missing data, not evidence of no synteny.`, ...dataNotes],
+    };
+  }
+
+  // ---- mode 2: how the chromosomes of two genomes correspond ----
+  if (!gene && !hasRegion) {
+    const docs = await syntenyGet(site, { system_name: query.genome, ...targetFilter, fl: "location,target,orientation" });   // the API takes fl as CSV
+    const byTarget = new Map();
+    for (const d of docs) {
+      const t = d.target.system_name, k = `${d.location.region}\t${d.target.region}`;
+      if (!byTarget.has(t)) byTarget.set(t, new Map());
+      const m = byTarget.get(t);
+      if (!m.has(k)) m.set(k, { region: d.location.region, target_region: d.target.region, blocks: 0, bp: 0, target_bp: 0, collinear_blocks: 0, inverted_blocks: 0 });
+      const c = m.get(k);
+      c.blocks++; c.bp += d.location.end - d.location.start + 1; c.target_bp += d.target.end - d.target.start + 1;
+      if (d.orientation > 0) c.collinear_blocks++; else if (d.orientation < 0) c.inverted_blocks++;
+    }
+    const partners = byTarget.size < target_genomes.length ? await syntenyPartners(site, query.genome) : null;
+    return {
+      mode: "correspondence", ...head,
+      targets: target_genomes.map((t) => {
+        const m = byTarget.get(t);
+        if (!m) return { genome: t, blocks: 0, no_synteny_with_target: true };
+        const rows = [...m.values()].sort((a, b) => b.bp - a.bp);
+        return {
+          genome: t, assembly: known.get(t)?.assembly ?? null, map: known.get(t)?.map,
+          blocks: rows.reduce((a, r) => a + r.blocks, 0), region_pairs: rows.length,
+          region_pairs_listed: Math.min(rows.length, SYNTENY.summaryRows),
+          correspondence: rows.slice(0, SYNTENY.summaryRows),
+        };
+      }),
+      ...(partners && { partners_available: partners.map((p) => p.genome) }),
+      notes: ["correspondence lists pairs of regions (chromosomes) by the bases of this genome covered by blocks between them (bp); target_bp is the same on the other side. Largest first. collinear_blocks and inverted_blocks count blocks by relative orientation (gene order the same, or reversed); any remainder has no recorded orientation.",
+              ...(partners ? ["A target with no_synteny_with_target has no blocks against this genome on this site: missing data, not a negative. partners_available lists the genomes that do."] : []), ...dataNotes],
+    };
+  }
+
+  // ---- mode 3: the blocks overlapping a gene or region ----
+  const docs = await syntenyGet(site, { l: `${query.map}:${query.region}:${query.start}:${query.end}`, ...targetFilter });
+  const blocks = docs.map((d) => ({
+    block: d.block,
+    target_genome: d.target.system_name,
+    query: syntenySide(d.location),
+    target: { map: d.target.map, ...syntenySide(d.target) },
+    // 0 = the source compara did not record it (a few hundred blocks on the all-plants site)
+    orientation: d.orientation > 0 ? "collinear" : d.orientation < 0 ? "inverted" : "not recorded",
+    contains_query: d.location.start <= query.start && d.location.end >= query.end,
+  })).sort((a, b) => a.target_genome.localeCompare(b.target_genome) || b.query.length - a.query.length);
+  const found = [...new Set(blocks.map((b) => b.target_genome))];
+  const out = {
+    mode: "blocks", ...head, region: query.region, start: query.start, end: query.end,
+    n_blocks: blocks.length, target_genomes_found: found,
+    blocks_listed: Math.min(blocks.length, max_blocks), blocks: blocks.slice(0, max_blocks),
+  };
+  const notes = [
+    "Each block pairs an interval of this genome ('query') with one of the target genome. A block locates a region, not a gene: for the orthologous gene use expand_gene_set, and for the genes in a target interval use genes_in_region with target.map.",
+    "contains_query:false means the block covers only part of the queried interval.",
+  ];
+  const missing = (target_genomes || []).filter((t) => !found.includes(t));
+  if (!blocks.length || missing.length) {
+    const partners = await syntenyPartners(site, query.genome);
+    const names = new Set(partners.map((p) => p.genome));
+    if (!partners.length) {
+      out.no_synteny_for_genome = true;
+      notes.unshift(`No synteny blocks were computed for ${query.genome} on this site. That is missing data, not evidence of no synteny.`);
+    } else {
+      const notPartner = missing.filter((t) => !names.has(t));
+      if (notPartner.length) { out.no_synteny_with_target = notPartner; notes.unshift(`${notPartner.join(", ")}: no synteny was computed against ${query.genome} on this site (missing data, not a negative).`); }
+      const realGap = target_genomes ? missing.filter((t) => names.has(t)) : (blocks.length ? [] : ["any partner"]);
+      if (realGap.length) notes.unshift(`This interval lies outside every synteny block with ${realGap.join(", ")}: a real gap in the blocks (a breakpoint, a lineage-specific region, or too few collinear genes there).`);
+      out.partners_available = partners.map((p) => p.genome);
+    }
+  }
+  out.notes = [...notes, ...dataNotes];
+  return out;
 }
 
 // --- gene_tree_view: open a gene tree in the tbrowse MCP App ---
@@ -3660,6 +3832,52 @@ const TOOL_REGISTRY = {
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
     handler: tool_blast_search,
+  },
+
+  synteny_blocks: {
+    definition: {
+      name: "synteny_blocks",
+      title: "Synteny blocks between genomes",
+      description: [
+        "Look up synteny: which region of another genome corresponds to a gene or region of this",
+        "one, how two genomes' chromosomes correspond, or which genomes have synteny at all.",
+        "",
+        "Three ways to call it:",
+        "  gene_id                        the blocks covering that gene, in every partner genome",
+        "  genome + region + start + end  the blocks overlapping that interval",
+        "  genome + target_genomes        which chromosomes correspond, by bases in blocks",
+        "  genome alone                   the genomes it has synteny with, and how many blocks",
+        "Add target_genomes to the first two to restrict the partners.",
+        "",
+        "Use for: \"what is the syntenic region of this gene in rice?\", \"which sorghum",
+        "chromosome matches rice chromosome 4?\", \"is this region inverted relative to maize?\".",
+        "A block pairs two intervals and can be megabases long, so it locates a region, not a",
+        "gene: for the orthologous gene itself use expand_gene_set; to list the genes inside a",
+        "target interval use genes_in_region with the block's target.map.",
+        "",
+        "Coverage is reference-centred and incomplete. A genome typically has blocks with a few",
+        "reference genomes only, many genomes have none, and some sites have no synteny data.",
+        "The result says which of these applies (no_synteny_for_genome, no_synteny_with_target,",
+        "or a real gap in the blocks) — never report missing data as absence of synteny.",
+      ].join("\n"),
+      inputSchema: {
+        type: "object",
+        properties: {
+          gene_id: { type: "string", description: "Gene stable ID (e.g. SORBI_3006G095600). Use this OR genome." },
+          genome: { type: "string", description: "Genome system_name (e.g. 'sorghum_bicolor'). Use this OR gene_id." },
+          region: { type: "string", description: "With genome: chromosome or scaffold name, e.g. '6'." },
+          start: { type: "integer", minimum: 1, description: "With genome and region: interval start (1-based)." },
+          end: { type: "integer", minimum: 1, description: "With genome and region: interval end." },
+          target_genomes: {
+            type: "array", items: { type: "string" }, minItems: 1, maxItems: SYNTENY.maxTargets,
+            description: "Restrict to these partner genomes (system_names). With genome alone, returns the chromosome correspondence instead of the partner list.",
+          },
+          max_blocks: { type: "integer", minimum: 1, maximum: SYNTENY.maxBlocks, description: `Blocks listed (default ${SYNTENY.defaultBlocks}); n_blocks always gives the total.` },
+        },
+      },
+      annotations: { readOnlyHint: true, openWorldHint: true },
+    },
+    handler: tool_synteny_blocks,
   },
 
   resolve_gene_ids: {
