@@ -67,6 +67,9 @@ module.exports = {
         // calls it directly. It has no public route.
         GRAMENE_BLAST_BASE: "http://localhost:2502",
         MCP_ALLOWED_ORIGINS: "http://localhost:3000,http://127.0.0.1:3000",
+        // Every tool call is appended here, and the usage dashboards (/mcp[/<site>]/usage) are
+        // rebuilt from it at startup. Without it, usage history is lost on every restart.
+        MCP_LOG_FILE: "/scratch/olson/logs/gramene-mcp.log",
       },
     },
   ],
