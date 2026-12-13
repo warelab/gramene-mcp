@@ -24,7 +24,7 @@ npm install
 | `MCP_PORT` | `8787` | Port to listen on |
 | `MCP_ALLOWED_ORIGINS` | _(localhost only)_ | Comma-separated CORS origins; set to `*` to allow all |
 | `MCP_LOG` | `true` | Write JSON request logs to stderr |
-| `MCP_LOG_FILE` | _(none)_ | Optional path for a persistent log file; replayed at startup to fill the usage dashboard |
+| `MCP_LOG_FILE` | _(none)_ | Optional path for a persistent log file; replayed at startup to fill the usage dashboard. Without it the dashboard covers the calls made since the server started |
 | `GRAMENE_SITES` | _(none)_ | Serve several sites from one process: comma-separated `id=apiBase` pairs, or a JSON array of `{id, apiBase, description}`. See [Multiple sites](#multiple-sites). Takes precedence over `GRAMENE_API_BASE`. |
 | `GRAMENE_API_BASE` | `https://data.gramene.org/v69` | Single-site shorthand: Gramene REST API base URL. The site id is the URL's last path segment (e.g. `v69`). |
 
@@ -50,6 +50,8 @@ On `initialize`, each site sends MCP `instructions` naming its site id, API base
 | `/mcp/<id>/usage` | Usage dashboard for that site |
 | `/mcp` | Alias for the **first** site listed |
 | `/mcp/usage` | Usage dashboard across all sites |
+
+Each dashboard covers the last week by default. Its buttons switch to the last day, month (30 days), year (365 days) or all time, and "Compare with" sets up to five earlier periods of the same length beside the current one; `?range=day|week|month|year|all` and `?compare=0..5` do the same on the page and on its JSON at `/usage/data`.
 
 Site ids may contain letters, digits, `_`, `.` and `-`; `usage` is reserved. `GET /mcp/<id>` returns a discovery document listing every configured site.
 

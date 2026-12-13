@@ -14,9 +14,8 @@ import { randomUUID } from "node:crypto";
  *   MCP_MAX_BODY_BYTES   Max request body size   (default: 1048576 / 1 MB)
  *   MCP_LOG              Set to "false" to disable JSON logging to stderr  (default: true)
  *   MCP_LOG_FILE         Path to append JSON log lines (persists across restarts). Replayed
- *                        once at startup to fill the usage dashboard.
- *   MCP_LOG_BUFFER_SIZE  Max tool_call events kept in memory for the dashboard when
- *                        MCP_LOG_FILE is not set (default: 10000)
+ *                        once at startup to fill the usage dashboard; without it the
+ *                        dashboard covers the calls made since the server started.
  *   MCP_UI_TBROWSE_HTML  Path to the built tbrowse MCP App page (default: ui/tbrowse.html
  *                        beside this file). When the file is missing the gene_tree_view
  *                        tool still works but returns text only.
@@ -103,7 +102,7 @@ function siteInstructions(site) {
 // want to inspect transport, protocol versions, and capabilities without an
 // initialize round-trip — modeled on https://pubmed.caseyjhand.com/mcp).
 const SERVER_NAME = "gramene-mcp";
-const SERVER_VERSION = "0.9.1";
+const SERVER_VERSION = "0.10.0";
 const SERVER_DESCRIPTION =
   "MCP server bridging AI agents to the Gramene plant genomics database " +
   "via the public REST API at data.gramene.org. Tools cover gene search, " +
@@ -211,22 +210,14 @@ const ALLOW_ALL_ORIGINS = ALLOWED_ORIGINS.has("*");
 // Optionally appends to MCP_LOG_FILE for dashboard persistence across restarts.
 const LOGGING_ENABLED = process.env.MCP_LOG !== "false";
 const LOG_FILE = process.env.MCP_LOG_FILE || null;
-const LOG_BUFFER_SIZE = Number(process.env.MCP_LOG_BUFFER_SIZE || "10000");
-
-// In-memory ring buffer — only tool_call events are stored here.
-const logBuffer = [];
 
 function log(event) {
   if (!LOGGING_ENABLED) return;
   const entry = { ts: new Date().toISOString(), ...event };
   process.stderr.write(JSON.stringify(entry) + "\n");
   if (entry.event === "tool_call") {
-    logBuffer.push(entry);
-    if (logBuffer.length > LOG_BUFFER_SIZE) logBuffer.shift();
-    if (LOG_FILE) {
-      if (usageReady) recordUsage(entry);
-      else usagePending.push(entry);
-    }
+    if (usageReady) recordUsage(entry);
+    else usagePending.push(entry);
   }
   if (LOG_FILE) {
     fs.appendFile(LOG_FILE, JSON.stringify(entry) + "\n", () => {});
@@ -234,113 +225,224 @@ function log(event) {
 }
 
 // --- Usage stats ---
-// One tally per dashboard scope: all sites together, and each site. With MCP_LOG_FILE set the
-// tallies are running totals: the file is replayed once at startup, as a stream, and each later
-// tool call is added as it is logged. The dashboard never reads the file. It used to read it
-// whole on every request; past ~512 MB the text no longer fits in one JS string, readFile
-// throws "Invalid string length", and every dashboard showed zero calls.
+// Every tool call is kept as one row of a compact column store (23 bytes a call), in time
+// order, so the dashboard can be asked for any window: a binary search finds the window's first
+// row and one pass over the rest counts it. With MCP_LOG_FILE set the store is filled at
+// startup by replaying the file as a stream, then by each call as it is logged. The dashboard
+// never reads the file: read whole it stops fitting in one JS string at ~512 MB ("Invalid
+// string length"), which once emptied every dashboard.
+const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
+// Fixed lengths, counted back from now. A month is 30 days and a year 365.
+const USAGE_RANGES = { day: DAY_MS, week: 7 * DAY_MS, month: 30 * DAY_MS, year: 365 * DAY_MS, all: Infinity };
+const DEFAULT_USAGE_RANGE = "week";
 const RECENT_EVENTS = 100;
 const DASHBOARD_SESSIONS = 50;
+const MAX_COMPARE = 5;            // earlier periods the dashboard can set beside the current one
 
-function newTally() {
+// Tool, session and site names are stored once; rows hold their index. Index 0 means "none".
+function nameTable() {
+  return { names: [undefined], index: new Map() };
+}
+
+function nameIndex(table, name) {
+  if (name === undefined || name === null) return 0;
+  const key = String(name);
+  let i = table.index.get(key);
+  if (i === undefined) {
+    i = table.names.length;
+    table.names.push(key);
+    table.index.set(key, i);
+  }
+  return i;
+}
+
+const USAGE_COLUMNS = ["ts", "tool", "session", "site", "ms", "failed"];
+const usage = {
+  n: 0,
+  ts: new Float64Array(4096),       // ms since the epoch; never decreases from row to row
+  tool: new Uint32Array(4096),
+  session: new Uint32Array(4096),
+  site: new Uint16Array(4096),
+  ms: new Uint32Array(4096),
+  failed: new Uint8Array(4096),
+  tools: nameTable(),
+  sessions: nameTable(),
+  sites: nameTable(),
+  siteTotals: [0],                  // all-time calls, by site index
+  siteFirst: [0],                   // time of the first call, by site index
+  recentAll: [],                    // the last RECENT_EVENTS events, oldest first
+  recentBySite: [],                 // the same per site, by site index
+};
+
+function pushRecent(list, e) {
+  list.push(e);
+  if (list.length > RECENT_EVENTS) list.shift();
+}
+
+function recordUsage(e) {
+  if (usage.n === usage.ts.length) {
+    for (const c of USAGE_COLUMNS) {
+      const bigger = new usage[c].constructor(usage[c].length * 2);
+      bigger.set(usage[c]);
+      usage[c] = bigger;
+    }
+  }
+  const i = usage.n++;
+  // The binary search needs rows in time order, so an entry stamped earlier than the one
+  // before it (appends can land out of order by a millisecond), or not stamped, takes its time.
+  const prev = i ? usage.ts[i - 1] : 0;
+  const ts = Date.parse(e.ts);
+  usage.ts[i] = ts >= prev ? ts : prev;
+  usage.tool[i] = nameIndex(usage.tools, e.tool);
+  usage.session[i] = nameIndex(usage.sessions, e.session);
+  usage.ms[i] = e.ms > 0 ? Math.min(e.ms, 0xffffffff) : 0;
+  usage.failed[i] = e.status === "ok" ? 0 : 1;
+
+  const site = nameIndex(usage.sites, e.site);    // 0 for entries from before multi-site routing
+  usage.site[i] = site;
+  if (!usage.siteTotals[site]) usage.siteFirst[site] = usage.ts[i];
+  usage.siteTotals[site] = (usage.siteTotals[site] || 0) + 1;
+  pushRecent(usage.recentAll, e);
+  if (site) pushRecent(usage.recentBySite[site] || (usage.recentBySite[site] = []), e);
+}
+
+// Index of the first row at or after time t (usage.n when there is none).
+function firstRowAtOrAfter(t) {
+  let lo = 0;
+  let hi = usage.n;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (usage.ts[mid] < t) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+// Count the rows of one site (every site when site is null) stamped in [from, to).
+// wanted is the site's index, or -1 when it has no call yet.
+function countWindow(site, wanted, from, to, withSessions) {
+  const nTools = usage.tools.names.length;
+  const calls = new Float64Array(nTools);
+  const errs = new Float64Array(nTools);
+  const msSum = new Float64Array(nTools);
+  const seen = new Uint8Array(usage.sessions.names.length);
+  const sessions = withSessions ? new Map() : null;
+  let total = 0, errors = 0, totalMs = 0, sessionCount = 0;
+  let lastSession = 0, s = null;
+
+  const end = to === Infinity ? usage.n : firstRowAtOrAfter(to);
+  for (let i = firstRowAtOrAfter(from); i < end; i++) {
+    if (site && usage.site[i] !== wanted) continue;
+    const t = usage.tool[i], failed = usage.failed[i], ms = usage.ms[i];
+    total++; errors += failed; totalMs += ms;
+    calls[t]++; errs[t] += failed; msSum[t] += ms;
+
+    const si = usage.session[i];
+    if (!si) continue;
+    if (!seen[si]) { seen[si] = 1; sessionCount++; }
+    if (!sessions) continue;
+    if (si !== lastSession) {
+      lastSession = si;
+      s = sessions.get(si);
+      if (!s) sessions.set(si, (s = { si, calls: 0, errors: 0, first: usage.ts[i], last: 0, tools: new Map() }));
+    }
+    s.calls++; s.errors += failed;
+    s.last = usage.ts[i];                          // rows are in time order
+    s.tools.set(t, (s.tools.get(t) || 0) + 1);
+  }
+
+  const byTool = [];
+  for (let t = 0; t < nTools; t++) {
+    if (!calls[t]) continue;
+    byTool.push({ tool: usage.tools.names[t], calls: calls[t], errors: errs[t], totalMs: msSum[t], avgMs: Math.round(msSum[t] / calls[t]) });
+  }
+  byTool.sort((a, b) => b.calls - a.calls);
+
   return {
-    total: 0, errors: 0, totalMs: 0,
-    byTool: new Map(), bySession: new Map(),
-    recent: [],     // the last RECENT_EVENTS events, oldest first
-    lastDay: [],    // timestamps (ms) of calls no older than a day when they were counted
-    pruneAt: 1024,
+    total,
+    errors,
+    errorRate: total ? ((errors / total) * 100).toFixed(1) : "0.0",
+    avgMs: total ? Math.round(totalMs / total) : 0,
+    sessionCount,
+    byTool,
+    sessions,
   };
 }
 
-function addToTally(t, e) {
-  const failed = e.status !== "ok";
-  t.total++;
-  if (failed) t.errors++;
-  if (e.ms) t.totalMs += e.ms;
+// Dashboard stats for one site (all sites when site is null) over one of USAGE_RANGES, with up
+// to MAX_COMPARE earlier periods of the same length for comparison ("all" has none). Every
+// top-level figure covers the current period, except calls1h, calls24h, allTime and firstCall.
+function usageStats(site, range, compare) {
+  const now = Date.now();
+  const length = USAGE_RANGES[range];              // Infinity for "all"
+  const wanted = site ? usage.sites.index.get(site.id) ?? -1 : 0;
+  const earlier = length === Infinity ? 0 : compare;
 
-  let tool = t.byTool.get(e.tool);
-  if (!tool) t.byTool.set(e.tool, (tool = { tool: e.tool, calls: 0, errors: 0, totalMs: 0 }));
-  tool.calls++;
-  if (failed) tool.errors++;
-  if (e.ms) tool.totalMs += e.ms;
+  // Period k covers [now - (k+1)·length, now - k·length); period 0 is the current one.
+  const periods = [];
+  for (let k = 0; k <= earlier; k++) {
+    const from = now - (k + 1) * length;
+    const to = k ? now - k * length : Infinity;
+    const w = countWindow(site, wanted, from, to, k === 0);
+    periods.push({ offset: k, from, to: k ? to : now, ...w });
+  }
+  const current = periods[0];
 
-  if (e.session) {
-    let s = t.bySession.get(e.session);
-    if (!s) {
-      // tools is keyed by a name the client sent, so it has no prototype to collide with.
-      s = { session: e.session, calls: 0, errors: 0, firstSeen: e.ts, lastSeen: e.ts, tools: Object.create(null) };
-      t.bySession.set(e.session, s);
-    }
-    s.calls++;
-    if (failed) s.errors++;
-    if (e.ts > s.lastSeen) s.lastSeen = e.ts;
-    if (e.ts < s.firstSeen) s.firstSeen = e.ts;
-    s.tools[e.tool] = (s.tools[e.tool] || 0) + 1;
+  let calls1h = 0, calls24h = 0;
+  for (let i = firstRowAtOrAfter(now - DAY_MS); i < usage.n; i++) {
+    if (site && usage.site[i] !== wanted) continue;
+    calls24h++;
+    if (usage.ts[i] >= now - HOUR_MS) calls1h++;
   }
 
-  t.recent.push(e);
-  if (t.recent.length > RECENT_EVENTS) t.recent.shift();
-
-  const now = Date.now();
-  const ts = Date.parse(e.ts);
-  if (ts >= now - DAY_MS) t.lastDay.push(ts);
-  // tallyStats drops timestamps as they age out; this keeps the list bounded when nobody looks.
-  if (t.lastDay.length >= t.pruneAt) {
-    t.lastDay = t.lastDay.filter((x) => x >= now - DAY_MS);
-    t.pruneAt = Math.max(1024, t.lastDay.length * 2);
-  }
-}
-
-function tallyStats(t) {
-  const now = Date.now();
-  t.lastDay = t.lastDay.filter((ts) => ts >= now - DAY_MS);
-  let calls1h = 0;
-  for (const ts of t.lastDay) if (ts >= now - 3_600_000) calls1h++;
+  const allTime = site ? usage.siteTotals[wanted] || 0 : usage.n;
+  const first = site ? usage.siteFirst[wanted] : usage.ts[0];
+  const recent = site ? usage.recentBySite[wanted] || [] : usage.recentAll;
+  const iso = (ms) => (Number.isFinite(ms) ? new Date(ms).toISOString() : null);
 
   return {
-    total: t.total,
-    errors: t.errors,
-    errorRate: t.total ? ((t.errors / t.total) * 100).toFixed(1) : "0.0",
-    avgMs: t.total ? Math.round(t.totalMs / t.total) : 0,
+    range,
+    ranges: Object.keys(USAGE_RANGES),
+    compare: earlier,
+    maxCompare: MAX_COMPARE,
+    total: current.total,
+    allTime,
+    firstCall: allTime ? iso(first) : null,
+    errors: current.errors,
+    errorRate: current.errorRate,
+    avgMs: current.avgMs,
     calls1h,
-    calls24h: t.lastDay.length,
-    byTool: [...t.byTool.values()]
-      .sort((a, b) => b.calls - a.calls)
-      .map((x) => ({ ...x, avgMs: x.calls ? Math.round(x.totalMs / x.calls) : 0 })),
-    sessions: [...t.bySession.values()]
-      .sort((a, b) => new Date(b.lastSeen) - new Date(a.lastSeen))
-      .slice(0, DASHBOARD_SESSIONS),
-    recent: [...t.recent].reverse(),
+    calls24h,
+    byTool: current.byTool,
+    periods: periods.map((p) => ({
+      offset: p.offset, from: iso(p.from), to: iso(p.to),
+      total: p.total, errors: p.errors, errorRate: p.errorRate, avgMs: p.avgMs,
+      sessions: p.sessionCount, byTool: p.byTool,
+    })),
+    sessions: [...current.sessions.values()]
+      .sort((a, b) => b.last - a.last)
+      .slice(0, DASHBOARD_SESSIONS)
+      .map((x) => {
+        // Keyed by a name the client sent, so it has no prototype to collide with.
+        const tools = Object.create(null);
+        for (const [t, n] of x.tools) tools[usage.tools.names[t]] = n;
+        return {
+          session: usage.sessions.names[x.si], calls: x.calls, errors: x.errors,
+          firstSeen: new Date(x.first).toISOString(), lastSeen: new Date(x.last).toISOString(), tools,
+        };
+      }),
+    recent: recent.filter((e) => !(Date.parse(e.ts) < current.from)).reverse(),
     source: LOG_FILE ? "file" : "memory",
-    buffered: logBuffer.length,
+    buffered: usage.n,
     replaying: !usageReady,
   };
 }
 
-const usageAll = newTally();
-const usageBySite = new Map();
 let usageReady = true;        // false while replayLogFile is reading the file
 const usagePending = [];      // calls logged during the replay; added after it, so order holds
 
-function recordUsage(e) {
-  addToTally(usageAll, e);
-  if (!e.site) return;        // entries from before multi-site routing name no site
-  let t = usageBySite.get(e.site);
-  if (!t) usageBySite.set(e.site, (t = newTally()));
-  addToTally(t, e);
-}
-
-// Dashboard stats for one site, or for all sites when site is null. Without MCP_LOG_FILE they
-// cover the in-memory buffer only.
-function usageStats(site) {
-  if (LOG_FILE) return tallyStats(site ? usageBySite.get(site.id) || newTally() : usageAll);
-  const t = newTally();
-  for (const e of logBuffer) if (!site || e.site === site.id) addToTally(t, e);
-  return tallyStats(t);
-}
-
-// Fold the tool calls already in MCP_LOG_FILE into the tallies. Call before the server starts
+// Fold the tool calls already in MCP_LOG_FILE into the store. Call before the server starts
 // listening: the file's size is taken synchronously, so anything logged afterwards lies beyond
 // it and is counted once, from usagePending.
 async function replayLogFile() {
@@ -5694,7 +5796,19 @@ function dashboardHtml(site) {
   *{box-sizing:border-box;margin:0;padding:0}
   body{font-family:system-ui,sans-serif;background:#f5f7fa;color:#1a1a2e;padding:24px}
   h1{font-size:1.4rem;font-weight:700;margin-bottom:4px;color:#1a1a2e}
-  .subtitle{font-size:.85rem;color:#666;margin-bottom:24px}
+  .subtitle{font-size:.85rem;color:#666;margin-bottom:16px}
+  .filters{display:flex;flex-wrap:wrap;align-items:center;gap:12px 20px;margin-bottom:24px}
+  .seg{display:inline-flex;flex-wrap:wrap;border:1px solid #d1d5db;border-radius:8px;overflow:hidden;background:#fff}
+  .seg button{font:inherit;font-size:.85rem;padding:7px 14px;border:0;border-right:1px solid #d1d5db;background:#fff;color:#374151;cursor:pointer}
+  .seg button:last-child{border-right:0}
+  .seg button:hover{background:#f3f4f6}
+  .seg button[aria-pressed="true"]{background:#2563eb;color:#fff;font-weight:600}
+  .seg button:focus-visible,.cmp select:focus-visible{outline:2px solid #1d4ed8;outline-offset:-2px}
+  .cmp{font-size:.85rem;color:#374151;display:inline-flex;align-items:center;gap:8px}
+  .cmp select{font:inherit;font-size:.85rem;padding:6px 8px;border:1px solid #d1d5db;border-radius:8px;background:#fff;color:#374151}
+  .cmp select:disabled{color:#9ca3af;background:#f3f4f6}
+  #content{transition:opacity .15s}
+  #content.stale{opacity:.5}
   .cards{display:flex;flex-wrap:wrap;gap:16px;margin-bottom:28px}
   .card{background:#fff;border-radius:10px;padding:18px 22px;flex:1;min-width:140px;box-shadow:0 1px 4px rgba(0,0,0,.08)}
   .card .label{font-size:.75rem;color:#888;text-transform:uppercase;letter-spacing:.05em}
@@ -5702,120 +5816,330 @@ function dashboardHtml(site) {
   .card .value.warn{color:#dc2626}
   section{background:#fff;border-radius:10px;padding:20px 24px;margin-bottom:20px;box-shadow:0 1px 4px rgba(0,0,0,.08)}
   section h2{font-size:1rem;font-weight:600;margin-bottom:16px;color:#374151}
+  section h3{font-size:.85rem;font-weight:600;margin:22px 0 4px;color:#374151}
+  .h-note{font-size:.8rem;font-weight:400;color:#6b7280}
+  .note{font-size:.78rem;color:#6b7280;margin-bottom:10px}
+  .scroll{overflow-x:auto}
   .bar-row{display:flex;align-items:center;gap:10px;margin-bottom:8px;font-size:.85rem}
   .bar-label{width:220px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#374151}
   .bar-track{flex:1;background:#e5e7eb;border-radius:4px;height:18px;overflow:hidden}
   .bar-fill{height:100%;background:#2563eb;border-radius:4px;transition:width .4s}
   .bar-fill.has-errors{background:#f59e0b}
-  .bar-count{width:80px;text-align:right;color:#6b7280}
-  .bar-ms{width:70px;text-align:right;color:#9ca3af;font-size:.78rem}
+  .bar-count{width:120px;text-align:right;color:#6b7280;font-variant-numeric:tabular-nums}
+  .bar-ms{width:70px;text-align:right;color:#9ca3af;font-size:.78rem;font-variant-numeric:tabular-nums}
   table{width:100%;border-collapse:collapse;font-size:.82rem}
   th{text-align:left;padding:6px 10px;border-bottom:2px solid #e5e7eb;color:#6b7280;font-weight:600;font-size:.75rem;text-transform:uppercase}
   td{padding:6px 10px;border-bottom:1px solid #f3f4f6;vertical-align:top;font-family:monospace}
   td.tool{font-weight:600;color:#1d4ed8;font-family:system-ui,sans-serif}
   td.session{font-size:.75rem;color:#6b7280;font-family:monospace}
   td.ok{color:#16a34a}td.error{color:#dc2626}
+  td.empty,p.empty{color:#9ca3af;text-align:center;padding:16px;font-family:system-ui,sans-serif;font-size:.85rem}
   tr:hover td{background:#f9fafb}
+  .cmp-table th,.cmp-table td{white-space:nowrap}
+  .cmp-table th.n,.cmp-table td.n{text-align:right;font-variant-numeric:tabular-nums}
+  .cmp-table td{font-family:system-ui,sans-serif;color:#374151;vertical-align:middle}
+  .cmp-table .when{display:block;font-size:.72rem;font-weight:400;color:#9ca3af;text-transform:none;letter-spacing:0}
+  .cmp-table tr.now td,.cmp-table td.now,.cmp-table th.now{background:#eff6ff}
+  .cmp-table tr.now td:first-child,.cmp-table th.now{color:#1e3a8a;font-weight:600}
+  .cmp-table td.bar{width:34%;min-width:140px}
+  .cmp-table .track{background:#e5e7eb;border-radius:0 4px 4px 0;height:14px;overflow:hidden}
+  .cmp-table .fill{display:block;height:100%;background:#2563eb;border-radius:0 4px 4px 0;min-width:1px}
+  .cmp-table .zero{color:#9ca3af}
+  .cmp-table .mini{display:block;height:4px;margin-top:3px;background:#e5e7eb;border-radius:0 2px 2px 0;overflow:hidden;min-width:56px}
+  .cmp-table .mini i{display:block;height:100%;background:#2563eb;border-radius:0 2px 2px 0}
+  .cmp-table .partial{display:block;font-size:.72rem;color:#b45309}
   .meta{font-size:.78rem;color:#9ca3af;margin-top:12px;text-align:right}
-  .refresh{font-size:.78rem;color:#6b7280;float:right;margin-top:-2px}
+  .refresh{font-size:.78rem;font-weight:400;color:#6b7280;float:right;margin-top:-2px}
   .args{max-width:380px;white-space:pre-wrap;word-break:break-all;color:#4b5563;font-size:.75rem}
 </style>
 </head>
 <body>
 <h1>Gramene MCP — Usage Dashboard (${scope})</h1>
 <p class="subtitle" id="subtitle">Loading…</p>
+<div class="filters">
+  <div class="seg" id="ranges" role="group" aria-label="Time range"></div>
+  <label class="cmp">Compare with <select id="compare"></select></label>
+</div>
+<div id="content">
 <div class="cards" id="cards"></div>
+<section id="comparison" hidden>
+  <h2>Compared with earlier periods</h2>
+  <div class="scroll"><table class="cmp-table" id="cmp-periods"></table></div>
+  <h3>Calls by tool, period by period</h3>
+  <p class="note">Oldest period on the left. The bar under each number is scaled within its own row: it shows how one tool changed, not how tools compare.</p>
+  <div class="scroll"><table class="cmp-table" id="cmp-tools"></table></div>
+</section>
 <section>
-  <h2>Calls by Tool <span class="refresh" id="countdown"></span></h2>
+  <h2>Calls by Tool <span class="h-note">· <span class="range-label"></span></span> <span class="refresh" id="countdown"></span></h2>
   <div id="bars"></div>
 </section>
 <section>
-  <h2>Sessions <span style="font-size:.8rem;font-weight:400;color:#9ca3af">(last 50 active)</span></h2>
-  <table><thead><tr><th>Session ID</th><th>Started</th><th>Last Active</th><th>Calls</th><th>Errors</th><th>Tools Used</th></tr></thead>
-  <tbody id="sessions"></tbody></table>
+  <h2>Sessions <span class="h-note">· the 50 most recently active, <span class="range-label"></span></span></h2>
+  <div class="scroll"><table><thead><tr><th>Session ID</th><th>Started</th><th>Last Active</th><th>Calls</th><th>Errors</th><th>Tools Used</th></tr></thead>
+  <tbody id="sessions"></tbody></table></div>
 </section>
 <section>
-  <h2>Recent Calls (last 100)</h2>
-  <table><thead><tr><th>Time</th><th>Site</th><th>Session</th><th>Tool</th><th>Status</th><th>ms</th><th>Args</th></tr></thead>
-  <tbody id="recent"></tbody></table>
+  <h2>Recent Calls <span class="h-note">· the newest 100, <span class="range-label"></span></span></h2>
+  <div class="scroll"><table><thead><tr><th>Time</th><th>Site</th><th>Session</th><th>Tool</th><th>Status</th><th>ms</th><th>Args</th></tr></thead>
+  <tbody id="recent"></tbody></table></div>
 </section>
+</div>
 <p class="meta" id="meta"></p>
 <script>
+// key, button label, unit, and what the label means exactly
+const RANGES = [
+  ['day', 'Last day', 'day', 'the last 24 hours'],
+  ['week', 'Last week', 'week', 'the last 7 days'],
+  ['month', 'Last month', 'month', 'the last 30 days'],
+  ['year', 'Last year', 'year', 'the last 365 days'],
+  ['all', 'All time', '', 'every call in the log'],
+];
+const MAX_COMPARE = 5;
+const query = new URLSearchParams(location.search);
+let range = query.get('range');
+if (!RANGES.some(r => r[0] === range)) range = 'week';
+let compare = Number(query.get('compare'));
+if (!Number.isInteger(compare) || compare < 0 || compare > MAX_COMPARE) compare = 0;
 let countdown = 30;
-async function load() {
-  try {
-    const d = await fetch('${dataPath}').then(r => r.json());
-    document.getElementById('subtitle').textContent =
-      new Date().toLocaleString() + ' — ' + d.total + ' total calls tracked (' + d.source + ')' +
-      (d.replaying ? ' — still reading the log file' : '');
+let loads = 0;
 
-    document.getElementById('cards').innerHTML = [
-      ['Total calls', d.total, false],
-      ['Last hour', d.calls1h, false],
-      ['Last 24h', d.calls24h, false],
+const $ = id => document.getElementById(id);
+function esc(v) {
+  return String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function num(n) { return Number(n).toLocaleString(); }
+function rangeInfo() { return RANGES.find(r => r[0] === range); }
+function plural(n, unit) { return n + ' ' + unit + (n === 1 ? '' : 's'); }
+// Build an element. Text goes in as text nodes, never as markup: tool names come from callers.
+function el(tag, props, kids) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (k === 'class') node.className = v;
+    else if (k === 'style') node.style.cssText = v;
+    else node.setAttribute(k, v);
+  }
+  node.append(...(kids || []));
+  return node;
+}
+
+function periodName(offset) {
+  const [, label, unit] = rangeInfo();
+  return offset === 0 ? label : plural(offset, unit) + ' earlier';
+}
+function periodDates(p) {
+  if (!p.from) return 'everything logged';
+  const opts = range === 'day'
+    ? { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }
+    : { month: 'short', day: 'numeric', year: 'numeric' };
+  return new Date(p.from).toLocaleString(undefined, opts) + ' – ' + new Date(p.to).toLocaleString(undefined, opts);
+}
+// A period that reaches back past the first logged call is not comparable as it stands.
+function coverage(p, d) {
+  if (!d.firstCall || !p.from) return '';
+  const first = new Date(d.firstCall).getTime();
+  if (new Date(p.to).getTime() <= first) return 'before the first logged call';
+  if (new Date(p.from).getTime() < first) return 'partial: the log starts ' + new Date(first).toLocaleDateString();
+  return '';
+}
+
+function drawControls() {
+  $('ranges').innerHTML = RANGES.map(([key, label, , meaning]) =>
+    '<button type="button" data-range="' + key + '" title="' + esc(meaning) + '" aria-pressed="' + (key === range) + '">' + label + '</button>'
+  ).join('');
+  const unit = rangeInfo()[2];
+  const select = $('compare');
+  select.disabled = !unit;
+  select.title = unit ? '' : 'All time has no earlier period to compare with';
+  select.replaceChildren(el('option', { value: '0' }, ['no earlier period']));
+  for (let n = 1; unit && n <= MAX_COMPARE; n++) {
+    select.append(el('option', { value: String(n) }, ['the ' + (n === 1 ? unit : n + ' ' + unit + 's') + ' before']));
+  }
+  select.value = unit ? String(compare) : '0';
+  const label = rangeInfo()[1].toLowerCase();
+  for (const node of document.querySelectorAll('.range-label')) node.textContent = label;
+}
+
+function changed() {
+  const u = new URL(location.href);
+  u.searchParams.set('range', range);
+  if (compare) u.searchParams.set('compare', compare); else u.searchParams.delete('compare');
+  history.replaceState(null, '', u);
+  drawControls();
+  countdown = 30;
+  $('content').classList.add('stale');       // keep the old figures on screen, dimmed, until the new ones arrive
+  load();
+}
+$('ranges').addEventListener('click', ev => {
+  const key = ev.target.dataset ? ev.target.dataset.range : null;
+  if (!key || key === range) return;
+  range = key;
+  changed();
+});
+$('compare').addEventListener('change', ev => {
+  compare = Number(ev.target.value) || 0;
+  changed();
+});
+
+function drawComparison(d) {
+  const periods = d.periods || [];
+  $('comparison').hidden = periods.length < 2;
+  if (periods.length < 2) return;
+
+  // Summary: one row per period, newest first.
+  const maxTotal = Math.max(1, ...periods.map(p => p.total));
+  const head = el('thead', {}, [el('tr', {}, [
+    el('th', {}, ['Period']), el('th', { class: 'n' }, ['Calls']), el('th', {}, ['']),
+    el('th', { class: 'n', title: 'Calls compared with the period just before' }, ['Change']),
+    el('th', { class: 'n' }, ['Errors']), el('th', { class: 'n' }, ['Error rate']),
+    el('th', { class: 'n' }, ['Avg resp']), el('th', { class: 'n' }, ['Sessions']), el('th', { class: 'n' }, ['Tools']),
+  ])]);
+  const body = el('tbody');
+  periods.forEach((p, i) => {
+    const before = periods[i + 1];
+    let change = '—';
+    if (before && before.total > 0 && !coverage(before, d)) {
+      const pct = (p.total - before.total) / before.total * 100;
+      change = (pct > 0 ? '▲ +' : pct < 0 ? '▼ −' : '') + Math.abs(pct).toFixed(Math.abs(pct) < 10 ? 1 : 0) + '%';
+    }
+    const gap = coverage(p, d);
+    const first = el('td', {}, [periodName(p.offset), el('span', { class: 'when' }, [periodDates(p)])]);
+    if (gap) first.append(el('span', { class: 'partial' }, [gap]));
+    body.append(el('tr', { class: p.offset === 0 ? 'now' : '', title: periodName(p.offset) + ' (' + periodDates(p) + '): ' + num(p.total) + ' calls' }, [
+      first,
+      el('td', { class: 'n' }, [num(p.total)]),
+      el('td', { class: 'bar' }, [el('div', { class: 'track' }, [el('span', { class: 'fill', style: 'width:' + (p.total / maxTotal * 100).toFixed(1) + '%' + (p.total ? '' : ';min-width:0') })])]),
+      el('td', { class: 'n' }, [change]),
+      el('td', { class: 'n' + (p.errors ? ' error' : '') }, [num(p.errors)]),
+      el('td', { class: 'n' }, [p.errorRate + '%']),
+      el('td', { class: 'n' }, [num(p.avgMs) + 'ms']),
+      el('td', { class: 'n' }, [num(p.sessions)]),
+      el('td', { class: 'n' }, [String(p.byTool.length)]),
+    ]));
+  });
+  $('cmp-periods').replaceChildren(head, body);
+
+  // Tools by period: oldest period on the left, the current one last.
+  const cols = [...periods].reverse();
+  const tools = new Map();                   // tool -> { calls per column, sum }
+  cols.forEach((p, c) => {
+    for (const t of p.byTool) {
+      const row = tools.get(t.tool) || { tool: t.tool, cells: cols.map(() => null), sum: 0 };
+      row.cells[c] = t;
+      row.sum += t.calls;
+      tools.set(t.tool, row);
+    }
+  });
+  const last = cols.length - 1;
+  const rows = [...tools.values()].sort((a, b) =>
+    ((b.cells[last] ? b.cells[last].calls : 0) - (a.cells[last] ? a.cells[last].calls : 0)) || (b.sum - a.sum));
+  const thead = el('thead', {}, [el('tr', {}, [el('th', {}, ['Tool']), ...cols.map(p =>
+    el('th', { class: 'n' + (p.offset === 0 ? ' now' : '') }, [periodName(p.offset), el('span', { class: 'when' }, [periodDates(p)])]))])]);
+  const tbody = el('tbody');
+  if (!rows.length) tbody.append(el('tr', {}, [el('td', { class: 'empty', colspan: String(cols.length + 1) }, ['No calls in any of these periods.'])]));
+  for (const row of rows) {
+    const max = Math.max(1, ...row.cells.map(c => (c ? c.calls : 0)));
+    tbody.append(el('tr', {}, [el('td', { class: 'tool' }, [String(row.tool)]), ...row.cells.map((c, i) => {
+      const calls = c ? c.calls : 0;
+      const tip = String(row.tool) + ', ' + periodName(cols[i].offset).toLowerCase() + ': ' + num(calls) + ' calls' +
+        (c ? ', ' + num(c.errors) + ' errors, avg ' + num(c.avgMs) + 'ms' : '');
+      return el('td', { class: 'n' + (cols[i].offset === 0 ? ' now' : ''), title: tip }, [
+        el('span', { class: calls ? '' : 'zero' }, [num(calls)]),
+        el('span', { class: 'mini' }, [el('i', { style: 'width:' + (calls / max * 100).toFixed(1) + '%' })]),
+      ]);
+    })]));
+  }
+  $('cmp-tools').replaceChildren(thead, tbody);
+}
+
+async function load() {
+  const mine = ++loads;
+  try {
+    const res = await fetch('${dataPath}?range=' + range + '&compare=' + (rangeInfo()[2] ? compare : 0));
+    const d = await res.json();
+    if (mine !== loads) return;               // a later choice has already asked for something else
+    if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
+    const label = rangeInfo()[1].toLowerCase();
+    $('subtitle').textContent =
+      new Date().toLocaleString() + ' — ' +
+      (range === 'all' ? num(d.total) + ' calls tracked'
+                       : num(d.total) + ' calls in the ' + label + ', of ' + num(d.allTime) + ' tracked') +
+      ' (' + d.source + ')' + (d.replaying ? ' — still reading the log file' : '');
+
+    $('cards').innerHTML = [
+      ['Calls · ' + label, num(d.total), false],
+      ['Last hour', num(d.calls1h), false],
+      ['Last 24h', num(d.calls24h), false],
       ['Error rate', d.errorRate + '%', d.errors > 0],
-      ['Avg resp', d.avgMs + 'ms', false],
+      ['Avg resp', num(d.avgMs) + 'ms', false],
       ['Tools used', d.byTool.length, false],
-    ].map(([label, value, warn]) =>
-      '<div class="card"><div class="label">' + label + '</div>' +
-      '<div class="value' + (warn ? ' warn' : '') + '">' + value + '</div></div>'
+    ].map(([name, value, warn]) =>
+      '<div class="card"><div class="label">' + esc(name) + '</div>' +
+      '<div class="value' + (warn ? ' warn' : '') + '">' + esc(value) + '</div></div>'
     ).join('');
 
+    drawComparison(d);
+
     const maxCalls = d.byTool[0]?.calls || 1;
-    document.getElementById('bars').innerHTML = d.byTool.map(t => {
+    $('bars').innerHTML = d.byTool.length ? d.byTool.map(t => {
       const pct = (t.calls / maxCalls * 100).toFixed(1);
       const hasErr = t.errors > 0;
-      return '<div class="bar-row">' +
-        '<div class="bar-label" title="' + t.tool + '">' + t.tool + '</div>' +
+      const tip = esc(t.tool + ': ' + num(t.calls) + ' calls, ' + num(t.errors) + ' errors, avg ' + num(t.avgMs) + 'ms');
+      return '<div class="bar-row" title="' + tip + '">' +
+        '<div class="bar-label">' + esc(t.tool) + '</div>' +
         '<div class="bar-track"><div class="bar-fill' + (hasErr ? ' has-errors' : '') +
           '" style="width:' + pct + '%"></div></div>' +
-        '<div class="bar-count">' + t.calls + (t.errors ? ' <span style="color:#dc2626">(' + t.errors + ' err)</span>' : '') + '</div>' +
-        '<div class="bar-ms">' + t.avgMs + 'ms</div>' +
+        '<div class="bar-count">' + num(t.calls) + (t.errors ? ' <span style="color:#dc2626">(' + num(t.errors) + ' err)</span>' : '') + '</div>' +
+        '<div class="bar-ms">' + num(t.avgMs) + 'ms</div>' +
         '</div>';
-    }).join('');
+    }).join('') : '<p class="empty">No calls in the ' + label + '.</p>';
 
-    document.getElementById('sessions').innerHTML = (d.sessions||[]).length
+    $('sessions').innerHTML = (d.sessions||[]).length
       ? d.sessions.map(s => {
           const sid = s.session ? s.session.slice(0,8) + '…' : '—';
           const tools = Object.entries(s.tools).sort((a,b)=>b[1]-a[1]).map(([t,n])=>t+(n>1?'×'+n:'')).join(', ');
           return '<tr>' +
-            '<td class="session" title="' + (s.session||'') + '">' + sid + '</td>' +
+            '<td class="session" title="' + esc(s.session) + '">' + esc(sid) + '</td>' +
             '<td>' + new Date(s.firstSeen).toLocaleString() + '</td>' +
             '<td>' + new Date(s.lastSeen).toLocaleString() + '</td>' +
-            '<td>' + s.calls + '</td>' +
-            '<td class="' + (s.errors?'error':'ok') + '">' + (s.errors||'0') + '</td>' +
-            '<td style="font-size:.78rem;color:#4b5563">' + tools + '</td>' +
+            '<td>' + num(s.calls) + '</td>' +
+            '<td class="' + (s.errors?'error':'ok') + '">' + num(s.errors||0) + '</td>' +
+            '<td style="font-size:.78rem;color:#4b5563">' + esc(tools) + '</td>' +
             '</tr>';
         }).join('')
-      : '<tr><td colspan="6" style="color:#9ca3af;text-align:center;padding:16px">No session data yet — sessions are tracked via Mcp-Session-Id header</td></tr>';
+      : '<tr><td colspan="6" class="empty">No sessions in the ' + label + ' — sessions are tracked via the Mcp-Session-Id header</td></tr>';
 
-    document.getElementById('recent').innerHTML = d.recent.map(e => {
+    $('recent').innerHTML = d.recent.length ? d.recent.map(e => {
       const args = e.args ? JSON.stringify(e.args, null, 0).slice(0, 200) : '';
       const t = new Date(e.ts).toLocaleString();
       const sid = e.session ? e.session.slice(0,8) + '…' : '—';
       return '<tr><td>' + t + '</td>' +
-        '<td>' + (e.site||'—') + '</td>' +
-        '<td class="session" title="' + (e.session||'') + '">' + sid + '</td>' +
-        '<td class="tool">' + (e.tool||'') + '</td>' +
-        '<td class="' + (e.status==='ok'?'ok':'error') + '">' + e.status + '</td>' +
-        '<td>' + (e.ms||'') + '</td>' +
-        '<td class="args">' + args.replace(/</g,'&lt;') + '</td></tr>';
-    }).join('');
+        '<td>' + esc(e.site||'—') + '</td>' +
+        '<td class="session" title="' + esc(e.session) + '">' + esc(sid) + '</td>' +
+        '<td class="tool">' + esc(e.tool) + '</td>' +
+        '<td class="' + (e.status==='ok'?'ok':'error') + '">' + esc(e.status) + '</td>' +
+        '<td>' + esc(e.ms||'') + '</td>' +
+        '<td class="args">' + esc(args) + '</td></tr>';
+    }).join('') : '<tr><td colspan="7" class="empty">No calls in the ' + label + '.</td></tr>';
 
-    document.getElementById('meta').textContent =
-      'Source: ' + d.source + (d.source==='memory' ? ' (' + d.buffered + ' events buffered)' : '') +
+    $('meta').textContent =
+      'A month is 30 days and a year 365, counted back from now · Source: ' + d.source +
+      (d.source==='memory' ? ' (' + num(d.buffered) + ' calls since the server started)' : '') +
       ' · MCP_LOG_FILE ' + (d.source==='file' ? 'enabled' : 'not set — history lost on restart');
+    $('content').classList.remove('stale');
   } catch(e) {
-    document.getElementById('subtitle').textContent = 'Error loading data: ' + e.message;
+    if (mine !== loads) return;
+    $('content').classList.remove('stale');
+    $('subtitle').textContent = 'Error loading data: ' + e.message;
   }
 }
 
 function tick() {
   countdown--;
-  document.getElementById('countdown').textContent = 'refreshing in ' + countdown + 's';
+  $('countdown').textContent = 'refreshing in ' + countdown + 's';
   if (countdown <= 0) { countdown = 30; load(); }
 }
 
+drawControls();
 load();
 setInterval(tick, 1000);
 </script>
@@ -5828,7 +6152,8 @@ setInterval(tick, 1000);
 // Routes (site = null when the path names no site):
 //   /mcp[/<site>]              MCP endpoint; bare /mcp serves DEFAULT_SITE
 //   /mcp[/<site>]/usage        usage dashboard; bare /mcp/usage covers all sites
-//   /mcp[/<site>]/usage/data   dashboard stats JSON
+//   /mcp[/<site>]/usage/data   dashboard stats JSON; ?range=day|week|month|year|all (default
+//                              week) and ?compare=0..5 earlier periods of that length
 function matchRoute(pathname) {
   const parts = pathname.split("/").filter(Boolean);
   if (parts.shift() !== "mcp") return null;
@@ -5870,7 +6195,15 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (route.view === "usage/data" && req.method === "GET") {
-      const stats = usageStats(route.site);
+      const range = url.searchParams.get("range") || DEFAULT_USAGE_RANGE;
+      if (!Object.hasOwn(USAGE_RANGES, range)) {
+        return send(res, 400, { error: `range must be one of: ${Object.keys(USAGE_RANGES).join(", ")}` }, cors);
+      }
+      const compare = Number(url.searchParams.get("compare") ?? 0);
+      if (!Number.isInteger(compare) || compare < 0 || compare > MAX_COMPARE) {
+        return send(res, 400, { error: `compare must be a whole number from 0 to ${MAX_COMPARE}` }, cors);
+      }
+      const stats = usageStats(route.site, range, compare);
       const body = JSON.stringify(stats);
       res.writeHead(200, {
         "Content-Type": "application/json; charset=utf-8",
