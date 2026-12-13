@@ -24,7 +24,7 @@ npm install
 | `MCP_PORT` | `8787` | Port to listen on |
 | `MCP_ALLOWED_ORIGINS` | _(localhost only)_ | Comma-separated CORS origins; set to `*` to allow all |
 | `MCP_LOG` | `true` | Write JSON request logs to stderr |
-| `MCP_LOG_FILE` | _(none)_ | Optional path for a persistent log file |
+| `MCP_LOG_FILE` | _(none)_ | Optional path for a persistent log file; replayed at startup to fill the usage dashboard |
 | `GRAMENE_SITES` | _(none)_ | Serve several sites from one process: comma-separated `id=apiBase` pairs, or a JSON array of `{id, apiBase, description}`. See [Multiple sites](#multiple-sites). Takes precedence over `GRAMENE_API_BASE`. |
 | `GRAMENE_API_BASE` | `https://data.gramene.org/v69` | Single-site shorthand: Gramene REST API base URL. The site id is the URL's last path segment (e.g. `v69`). |
 

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import http from "node:http";
+import readline from "node:readline";
 import { randomUUID } from "node:crypto";
 
 /**
@@ -12,8 +13,10 @@ import { randomUUID } from "node:crypto";
  *   MCP_ALLOWED_ORIGINS  Comma-separated origins (default: localhost only)
  *   MCP_MAX_BODY_BYTES   Max request body size   (default: 1048576 / 1 MB)
  *   MCP_LOG              Set to "false" to disable JSON logging to stderr  (default: true)
- *   MCP_LOG_FILE         Path to append JSON log lines (persists across restarts)
- *   MCP_LOG_BUFFER_SIZE  Max tool_call events kept in memory for the dashboard (default: 10000)
+ *   MCP_LOG_FILE         Path to append JSON log lines (persists across restarts). Replayed
+ *                        once at startup to fill the usage dashboard.
+ *   MCP_LOG_BUFFER_SIZE  Max tool_call events kept in memory for the dashboard when
+ *                        MCP_LOG_FILE is not set (default: 10000)
  *   MCP_UI_TBROWSE_HTML  Path to the built tbrowse MCP App page (default: ui/tbrowse.html
  *                        beside this file). When the file is missing the gene_tree_view
  *                        tool still works but returns text only.
@@ -100,7 +103,7 @@ function siteInstructions(site) {
 // want to inspect transport, protocol versions, and capabilities without an
 // initialize round-trip — modeled on https://pubmed.caseyjhand.com/mcp).
 const SERVER_NAME = "gramene-mcp";
-const SERVER_VERSION = "0.9.0";
+const SERVER_VERSION = "0.9.1";
 const SERVER_DESCRIPTION =
   "MCP server bridging AI agents to the Gramene plant genomics database " +
   "via the public REST API at data.gramene.org. Tools cover gene search, " +
@@ -220,79 +223,151 @@ function log(event) {
   if (entry.event === "tool_call") {
     logBuffer.push(entry);
     if (logBuffer.length > LOG_BUFFER_SIZE) logBuffer.shift();
+    if (LOG_FILE) {
+      if (usageReady) recordUsage(entry);
+      else usagePending.push(entry);
+    }
   }
   if (LOG_FILE) {
     fs.appendFile(LOG_FILE, JSON.stringify(entry) + "\n", () => {});
   }
 }
 
-// Read tool_call events from MCP_LOG_FILE (returns array, newest-last).
-async function readLogFile() {
-  if (!LOG_FILE) return [];
-  try {
-    const text = await fs.promises.readFile(LOG_FILE, "utf8");
-    return text.split("\n")
-      .filter(Boolean)
-      .map(line => { try { return JSON.parse(line); } catch { return null; } })
-      .filter(e => e && e.event === "tool_call");
-  } catch {
-    return [];
-  }
+// --- Usage stats ---
+// One tally per dashboard scope: all sites together, and each site. With MCP_LOG_FILE set the
+// tallies are running totals: the file is replayed once at startup, as a stream, and each later
+// tool call is added as it is logged. The dashboard never reads the file. It used to read it
+// whole on every request; past ~512 MB the text no longer fits in one JS string, readFile
+// throws "Invalid string length", and every dashboard showed zero calls.
+const DAY_MS = 86_400_000;
+const RECENT_EVENTS = 100;
+const DASHBOARD_SESSIONS = 50;
+
+function newTally() {
+  return {
+    total: 0, errors: 0, totalMs: 0,
+    byTool: new Map(), bySession: new Map(),
+    recent: [],     // the last RECENT_EVENTS events, oldest first
+    lastDay: [],    // timestamps (ms) of calls no older than a day when they were counted
+    pruneAt: 1024,
+  };
 }
 
-// Compute dashboard stats from an array of tool_call events.
-function computeStats(events) {
-  const byTool = {};
-  let errors = 0;
-  let totalMs = 0;
-  const cutoff1h = Date.now() - 3600_000;
-  const cutoff24h = Date.now() - 86_400_000;
-  let calls1h = 0, calls24h = 0;
+function addToTally(t, e) {
+  const failed = e.status !== "ok";
+  t.total++;
+  if (failed) t.errors++;
+  if (e.ms) t.totalMs += e.ms;
 
-  for (const e of events) {
-    const t = byTool[e.tool] || (byTool[e.tool] = { tool: e.tool, calls: 0, errors: 0, totalMs: 0 });
-    t.calls++;
-    if (e.status !== "ok") { t.errors++; errors++; }
-    if (e.ms) { t.totalMs += e.ms; totalMs += e.ms; }
-    const ts = new Date(e.ts).getTime();
-    if (ts >= cutoff1h) calls1h++;
-    if (ts >= cutoff24h) calls24h++;
-  }
+  let tool = t.byTool.get(e.tool);
+  if (!tool) t.byTool.set(e.tool, (tool = { tool: e.tool, calls: 0, errors: 0, totalMs: 0 }));
+  tool.calls++;
+  if (failed) tool.errors++;
+  if (e.ms) tool.totalMs += e.ms;
 
-  const toolStats = Object.values(byTool)
-    .sort((a, b) => b.calls - a.calls)
-    .map(t => ({ ...t, avgMs: t.calls ? Math.round(t.totalMs / t.calls) : 0 }));
-
-  // Per-session aggregation
-  const bySession = {};
-  for (const e of events) {
-    if (!e.session) continue;
-    const s = bySession[e.session] || (bySession[e.session] = {
-      session: e.session, calls: 0, errors: 0, firstSeen: e.ts, lastSeen: e.ts, tools: {}
-    });
+  if (e.session) {
+    let s = t.bySession.get(e.session);
+    if (!s) {
+      // tools is keyed by a name the client sent, so it has no prototype to collide with.
+      s = { session: e.session, calls: 0, errors: 0, firstSeen: e.ts, lastSeen: e.ts, tools: Object.create(null) };
+      t.bySession.set(e.session, s);
+    }
     s.calls++;
-    if (e.status !== "ok") s.errors++;
+    if (failed) s.errors++;
     if (e.ts > s.lastSeen) s.lastSeen = e.ts;
     if (e.ts < s.firstSeen) s.firstSeen = e.ts;
     s.tools[e.tool] = (s.tools[e.tool] || 0) + 1;
   }
-  const sessions = Object.values(bySession)
-    .sort((a, b) => new Date(b.lastSeen) - new Date(a.lastSeen))
-    .slice(0, 50); // cap at 50 most recent sessions
+
+  t.recent.push(e);
+  if (t.recent.length > RECENT_EVENTS) t.recent.shift();
+
+  const now = Date.now();
+  const ts = Date.parse(e.ts);
+  if (ts >= now - DAY_MS) t.lastDay.push(ts);
+  // tallyStats drops timestamps as they age out; this keeps the list bounded when nobody looks.
+  if (t.lastDay.length >= t.pruneAt) {
+    t.lastDay = t.lastDay.filter((x) => x >= now - DAY_MS);
+    t.pruneAt = Math.max(1024, t.lastDay.length * 2);
+  }
+}
+
+function tallyStats(t) {
+  const now = Date.now();
+  t.lastDay = t.lastDay.filter((ts) => ts >= now - DAY_MS);
+  let calls1h = 0;
+  for (const ts of t.lastDay) if (ts >= now - 3_600_000) calls1h++;
 
   return {
-    total: events.length,
-    errors,
-    errorRate: events.length ? ((errors / events.length) * 100).toFixed(1) : "0.0",
-    avgMs: events.length ? Math.round(totalMs / events.length) : 0,
+    total: t.total,
+    errors: t.errors,
+    errorRate: t.total ? ((t.errors / t.total) * 100).toFixed(1) : "0.0",
+    avgMs: t.total ? Math.round(t.totalMs / t.total) : 0,
     calls1h,
-    calls24h,
-    byTool: toolStats,
-    sessions,
-    recent: events.slice(-100).reverse(),
+    calls24h: t.lastDay.length,
+    byTool: [...t.byTool.values()]
+      .sort((a, b) => b.calls - a.calls)
+      .map((x) => ({ ...x, avgMs: x.calls ? Math.round(x.totalMs / x.calls) : 0 })),
+    sessions: [...t.bySession.values()]
+      .sort((a, b) => new Date(b.lastSeen) - new Date(a.lastSeen))
+      .slice(0, DASHBOARD_SESSIONS),
+    recent: [...t.recent].reverse(),
     source: LOG_FILE ? "file" : "memory",
     buffered: logBuffer.length,
+    replaying: !usageReady,
   };
+}
+
+const usageAll = newTally();
+const usageBySite = new Map();
+let usageReady = true;        // false while replayLogFile is reading the file
+const usagePending = [];      // calls logged during the replay; added after it, so order holds
+
+function recordUsage(e) {
+  addToTally(usageAll, e);
+  if (!e.site) return;        // entries from before multi-site routing name no site
+  let t = usageBySite.get(e.site);
+  if (!t) usageBySite.set(e.site, (t = newTally()));
+  addToTally(t, e);
+}
+
+// Dashboard stats for one site, or for all sites when site is null. Without MCP_LOG_FILE they
+// cover the in-memory buffer only.
+function usageStats(site) {
+  if (LOG_FILE) return tallyStats(site ? usageBySite.get(site.id) || newTally() : usageAll);
+  const t = newTally();
+  for (const e of logBuffer) if (!site || e.site === site.id) addToTally(t, e);
+  return tallyStats(t);
+}
+
+// Fold the tool calls already in MCP_LOG_FILE into the tallies. Call before the server starts
+// listening: the file's size is taken synchronously, so anything logged afterwards lies beyond
+// it and is counted once, from usagePending.
+async function replayLogFile() {
+  usageReady = false;
+  const t0 = Date.now();
+  let size = 0;
+  let events = 0;
+  let error;
+  try { size = fs.statSync(LOG_FILE).size; } catch { /* no log file yet */ }
+  if (size > 0) {
+    try {
+      const input = fs.createReadStream(LOG_FILE, { end: size - 1 });
+      const lines = readline.createInterface({ input, crlfDelay: Infinity });
+      input.on("error", (err) => { error = err?.message || String(err); lines.close(); });
+      for await (const line of lines) {
+        let e;
+        try { e = JSON.parse(line); } catch { continue; }   // a torn or foreign line
+        if (e && e.event === "tool_call") { recordUsage(e); events++; }
+      }
+    } catch (err) {
+      error = err?.message || String(err);
+    }
+  }
+  for (const e of usagePending) recordUsage(e);
+  usagePending.length = 0;
+  usageReady = true;
+  log({ event: "usage_replay", status: error ? "error" : "ok", events, bytes: size, ms: Date.now() - t0, ...(error && { error }) });
 }
 
 // --- Session tracking ---
@@ -5671,7 +5746,8 @@ async function load() {
   try {
     const d = await fetch('${dataPath}').then(r => r.json());
     document.getElementById('subtitle').textContent =
-      new Date().toLocaleString() + ' — ' + d.total + ' total calls tracked (' + d.source + ')';
+      new Date().toLocaleString() + ' — ' + d.total + ' total calls tracked (' + d.source + ')' +
+      (d.replaying ? ' — still reading the log file' : '');
 
     document.getElementById('cards').innerHTML = [
       ['Total calls', d.total, false],
@@ -5794,9 +5870,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (route.view === "usage/data" && req.method === "GET") {
-      let events = LOG_FILE ? await readLogFile() : logBuffer;
-      if (route.site) events = events.filter((e) => e.site === route.site.id);
-      const stats = computeStats(events);
+      const stats = usageStats(route.site);
       const body = JSON.stringify(stats);
       res.writeHead(200, {
         "Content-Type": "application/json; charset=utf-8",
@@ -5873,6 +5947,7 @@ const USE_STDIO = process.argv.includes("--stdio") || process.env.MCP_STDIO === 
 if (USE_STDIO) {
   runStdio();
 } else {
+  if (LOG_FILE) replayLogFile();
   server.listen(PORT, HOST, () => {
     console.error(`Gramene MCP server listening on http://${HOST}:${PORT}/mcp`);
     for (const s of SITES.values()) {
